@@ -1,0 +1,15 @@
+{
+  "name": "quantum-beach-3d",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Quantum-Beach three.js 3D remake (no build step; this file only pins dev tooling and an offline copy of the CDN libraries)",
+  "type": "module",
+  "scripts": {
+    "serve": "node tools/serve.mjs",
+    "shot": "node tools/screenshot.mjs"
+  },
+  "devDependencies": {
+    "three": "0.187.0",
+    "lil-gui": "0.21.0"
+  }
+}
