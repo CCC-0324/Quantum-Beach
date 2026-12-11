@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>M2 場景測試台</title>
+<!-- importmap：版本鎖定，所有頁面必須相同（見 docs/ARCHITECTURE.md §importmap） -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+// URL 參數（截圖工具用；也可手動加）：
+//   seed=<種子>  quantum=1  rain=<0..1>  whirlpool=1  hover=gx,gy  throw=1  hints=1
+//   flip=<0..1>（凍結在翻轉中的某個進度）  time=day|dusk|night（harness）  zoom=<倍率>（harness）
+import { createHarness } from '../src/core/harness.js';
+import {
+  createSceneView, generateMap, generateNextMap, firstMapSpawn, randomSeed, EXIT_SIDES, mapStats,
+} from '../src/scene/index.js';
+
+const params = new URLSearchParams(location.search);
+const num = (k, d) => (params.get(k) !== null && params.get(k) !== '' ? Number(params.get(k)) : d);
+
+const ui = {
+  seed: params.get('seed') ?? '7776458',
+  exitSide: 'right',
+  quantum: params.get('quantum') === '1',
+  rain: num('rain', 0),
+  whirlpool: params.get('whirlpool') === '1',
+  hoverMode: params.get('throw') === '1' ? 'throw' : 'normal',
+  hoverOnMouse: true,
+  hints: params.get('hints') === '1',
+  flipFreeze: params.get('flip') !== null ? num('flip', 0.5) : -1,
+  info: '',
+};
+
+let scene = null;
+let current = null; // { map, seed }
+const state = {};   // 給 sync 的狀態（測試台以 setter 為主，只有凍結翻轉時放 worldFlip）
+
+function deepestNearCenter(map) {
+  let best = null, bd = Infinity;
+  for (let gy = 0; gy < map.length; gy++) for (let gx = 0; gx < map[0].length; gx++) {
+    if (map[gy][gx] !== -1) continue;
+    const d = (gx - 10) ** 2 + (gy - 9) ** 2;
+    if (d < bd) { bd = d; best = { gx, gy }; }
+  }
+  return best;
+}
+
+function pickTiles(map, n, pred) {
+  const out = [];
+  for (let gy = 0; gy < map.length && out.length < n; gy++) for (let gx = 0; gx < map[0].length && out.length < n; gx++) {
+    if (pred(map[gy][gx], gx, gy)) out.push({ gx, gy });
+  }
+  return out;
+}
+
+function applyMap(map, seed, ctx, movePlayer = !params.has('player')) {
+  current = { map, seed };
+  ui.seed = String(seed);
+  ctx.world.setMap(map);
+  scene.buildMap(map, seed);
+  if (movePlayer) { const sp = firstMapSpawn(map); ctx.player.gx = sp.gx; ctx.player.gy = sp.gy; }
+  applyWhirlpool();
+  applyHints();
+  const s = mapStats(map);
+  ui.info = `深${s[-1]} 淺${s[0]} 沙${s[1]} 草${s[2]} 石${s[3]}`;
+}
+
+function applyWhirlpool() {
+  if (!scene || !current) return;
+  const wp = ui.whirlpool ? deepestNearCenter(current.map) : null;
+  scene.setWhirlpool(wp ? wp.gx : null, wp ? wp.gy : null);
+}
+
+function applyHints() {
+  if (!scene || !current) return;
+  const m = current.map;
+  const sand = pickTiles(m, 40, (t, gx, gy) => t === 1 && gx > 4 && gy > 4);
+  const grass = pickTiles(m, 40, (t, gx, gy) => t === 2 && gx > 6 && gy > 3);
+  const pick = (list, i) => (ui.hints && list.length ? list[Math.min(list.length - 1, i)] : null);
+  const b = pick(sand, 3), n = pick(sand, 18), c = pick(grass, 8);
+  scene.setHint('basket', b?.gx ?? null, b?.gy);
+  scene.setHint('net', n?.gx ?? null, n?.gy);
+  scene.setHint('sandcastle', c?.gx ?? null, c?.gy);
+}
+
+const harness = await createHarness({
+  title: 'M2 場景測試台',
+  zoom: 1.0,
+  terrain: false,
+  setup(ctx) {
+    scene = createSceneView(ctx);
+    ctx.scene2 = scene;
+    window.__scene = scene;
+    ctx.addView(scene, () => state, 'M2 scene');
+    const g = generateMap({ seed: ui.seed });
+    applyMap(g.map, g.seed, ctx);
+    scene.setQuantum(ui.quantum);
+    scene.setRain(ui.rain);
+
+    // URL：懸停格
+    const hv = (params.get('hover') || '').split(',').map(Number);
+    if (hv.length === 2 && hv.every(Number.isFinite)) { ui.hoverOnMouse = false; scene.setHover(hv[0], hv[1], ui.hoverMode); }
+    // URL：凍結翻轉
+    if (ui.flipFreeze >= 0) state.worldFlip = { phase: 'flip', t: ui.flipFreeze, toQuantum: !ui.quantum };
+
+    // 滑鼠懸停 → 括號高亮
+    const canvas = ctx.rendererCtl.canvas;
+    canvas.addEventListener('pointermove', (e) => {
+      if (!ui.hoverOnMouse) return;
+      const r = canvas.getBoundingClientRect();
+      const hit = ctx.world.pickTile(((e.clientX - r.left) / r.width) * 2 - 1, -(((e.clientY - r.top) / r.height) * 2 - 1));
+      if (hit) scene.setHover(hit.gx, hit.gy, ui.hoverMode); else scene.setHover(null);
+    });
+    canvas.addEventListener('pointerleave', () => { if (ui.hoverOnMouse) scene.setHover(null); });
+    ctx.events.on('scene:flip', (e) => console.log('[scene:flip]', e.phase));
+  },
+  gui(folder, ctx) {
+    const fMap = folder.addFolder('地圖');
+    fMap.add(ui, 'seed').name('種子').listen().onFinishChange((v) => {
+      const g = generateMap({ seed: v });
+      applyMap(g.map, g.seed, ctx);
+    });
+    fMap.add({ random: () => { const g = generateMap({ seed: randomSeed() }); applyMap(g.map, g.seed, ctx); } }, 'random').name('🎲 隨機地圖');
+    fMap.add(ui, 'exitSide', EXIT_SIDES).name('出口方向');
+    fMap.add({ next: () => {
+      const g = generateNextMap(current.map, ui.exitSide, randomSeed());
+      applyMap(g.map, g.seed, ctx);
+    } }, 'next').name('➡ 從出口接續下一張');
+    fMap.add(ui, 'info').name('地形格數').listen().disable();
+
+    const fW = folder.addFolder('世界 / 天氣');
+    fW.add(ui, 'quantum').name('量子地圖（直接切換）').listen().onChange((v) => scene.setQuantum(v));
+    fW.add({ flip: async () => {
+      delete state.worldFlip;
+      const to = !ui.quantum;
+      await scene.playFlip(to, () => console.log('[flip] midpoint'));
+      ui.quantum = to;
+    } }, 'flip').name('🔄 播放翻轉過場');
+    fW.add(ui, 'rain', 0, 1, 0.01).name('雨量').onChange((v) => scene.setRain(v));
+    fW.add({ day: () => ctx.daynight.setTimeOverride(0) }, 'day').name('☀ 白天');
+    fW.add({ night: () => ctx.daynight.setTimeOverride(1) }, 'night').name('🌙 夜晚');
+    fW.add(ui, 'whirlpool').name('深海漩渦').onChange(applyWhirlpool);
+
+    const fH = folder.addFolder('高亮');
+    fH.add(ui, 'hoverOnMouse').name('滑鼠懸停顯示括號');
+    fH.add(ui, 'hoverMode', ['normal', 'throw']).name('懸停模式');
+    fH.add(ui, 'hints').name('綠/藍/白提示框').onChange(applyHints);
+
+    const fI = folder.addFolder('統計');
+    const stats = { triangles: 0, buildMs: 0, grains: 0 };
+    fI.add(stats, 'triangles').listen().disable();
+    fI.add(stats, 'grains').name('沙地閃光數').listen().disable();
+    fI.add(stats, 'buildMs').name('建圖 ms').listen().disable();
+    setInterval(() => {
+      const i = scene.info;
+      stats.triangles = i.triangles; stats.grains = i.grains; stats.buildMs = Math.round(i.buildMs * 10) / 10;
+    }, 500);
+  },
+});
+window.__ctx = harness;
+</script>
+</body>
+</html>

@@ -1,6 +1,26 @@
 # M2 場景（`src/scene/`）
 
-> 狀態：**未開始**（佔位說明，由 M2 的開發對話取代成實際內容）。
+> 狀態：**完成**（分支 `m2-scene`）。使用方式、State 契約、API 見 [`docs/modules/m2-scene.md`](../../docs/modules/m2-scene.md)；
+> 測試台 `test/scene.html`。以下為原始範圍說明。
+
+## 檔案
+
+| 檔案 | 內容 |
+|---|---|
+| `index.js` | 公開入口（re-export） |
+| `sceneView.js` | `createSceneView(ctx)`：組裝下列子系統、state 同步、量子配色、翻轉過場 |
+| `mapgen.js` | v1.1 § 17 地形生成純邏輯移植（不 import three.js）；`dev/verify-mapgen.mjs` 對照驗證 |
+| `palette.js` | v1.1 `COLOR`／`COLOR_QUANTUM`／`PATTERN_STYLE` 與 3D 調色 |
+| `fields.js` | 距離場／逐格貼圖資料（浪花、濕沙、水深、雨的落點） |
+| `terrainGeometry.js` | 地形與水面幾何（倒角、只產生外露側面）、沙粒閃光位置 |
+| `terrain.js` | 地形 4 個 mesh + TSL 程序紋理 |
+| `water.js` | 水面：深度配色、波浪法線、浪花、高光 |
+| `sparkle.js` | 沙地閃光（v1.1 § 16） |
+| `rain.js` | GPU 雨絲與水花（v1.1 § 00.5） |
+| `whirlpool.js` | 深海漩渦（v1.1 § 22.5） |
+| `highlight.js` | 懸停括號、製作提示框與箭頭（v1.1 § 20） |
+| `tslUtil.js` | TSL 小工具（雜訊、場貼圖解碼、`finalizeMaterial` → `materials.adopt`） |
+| `testTerrain.js` | `mountSceneTerrain(ctx)`：其他部件測試台使用真實地形 |
 
 > 地形方塊、海床、水面、海岸泡沫、地圖邊緣，以及量子地圖的配色切換。
 
