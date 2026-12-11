@@ -9,7 +9,8 @@
 //   scene.setRain(0.6);                    // 雨量 0..1
 //   scene.setHover(gx, gy, 'normal'|'throw'); scene.setHint('basket'|'net'|'sandcastle', gx, gy | null)
 // state 契約見 docs/modules/m2-scene.md；setter 與 state 擇一使用：state 中「有出現」的欄位
-// 每幀覆蓋 setter 的值，沒出現的欄位沿用 setter。View 不修改 state。
+// 每幀覆蓋 setter 的值，沒出現的欄位沿用 setter。ctx.world.quantum 改變時視同 setQuantum()。
+// View 不修改 state，也不寫入 ctx.world。
 //
 // 節點結構（根節點保持在原點、不旋轉；harness 轉盤模式會設定根節點的 rotation.y）：
 //   object3d
@@ -124,6 +125,7 @@ export function createSceneView(ctx) {
   let warmFrames = 0;          // 換地圖後幾幀讓背面也畫一次（預先編譯 shader）
   let quantum = false;         // 目前顯示的世界（翻轉中 = 翻轉前的世界）
   let manualQuantum = false;
+  let lastWorldQuantum = ctx.world ? ctx.world.quantum : undefined;
   let lastNow = 0;
   let lastFlipPhase = null;
   let midFired = false;
@@ -200,10 +202,16 @@ export function createSceneView(ctx) {
       buildMap(sMap, state.mapSeed ?? state.seed ?? seed);
     } else if (!sMap && ctx.world && ctx.world.version !== builtWorldVersion) {
       builtWorldVersion = ctx.world.version;
-      buildMap(ctx.world.map, state.mapSeed ?? ctx.world.seed ?? seed);
+      // world.setQuantum 也會讓 version +1：地圖沒變就不重建
+      if (!map || !sameMap(ctx.world.map, map)) buildMap(ctx.world.map, state.mapSeed ?? ctx.world.seed ?? seed);
     }
 
     // ── 世界（量子）與翻轉 ──
+    // ctx.world.quantum 改變時跟著切換（與 setQuantum() 以「最後一次變更」為準）
+    if (ctx.world && ctx.world.quantum !== lastWorldQuantum) {
+      lastWorldQuantum = ctx.world.quantum;
+      manualQuantum = !!lastWorldQuantum;
+    }
     let wantQuantum = manualQuantum;
     if (state.isQuantumMap !== undefined) wantQuantum = !!state.isQuantumMap;
     else if (state.quantum !== undefined) wantQuantum = !!state.quantum;
