@@ -25,7 +25,7 @@ import { SUN_DIRECTION } from '../render/lighting.js';
 import { CAMERA_OFFSET_DIR } from '../render/camera.js';
 import { buildWaterGeometry } from './terrainGeometry.js';
 import { SCENE_COLORS as C } from './palette.js';
-import { srgb, toLinear, hash12, valueNoise, fieldUV, decodeSD, finalizeMaterial } from './tslUtil.js';
+import { srgb, toLinear, hash12, valueNoise, fieldUV, decodeSD, finalizeMaterial, detailFade } from './tslUtil.js';
 import { FIELD_SD_RANGE, FIELD_DEPTH_RANGE } from './fields.js';
 
 /** v1.1 wavePhase（弧度）每毫秒的增量：0.04 / (1000/60) */
@@ -101,7 +101,7 @@ function makeWaterMaterial(mats, fieldTex, sideQ) {
   const bandW = float(0.045).add(visible.mul(0.03));
   const band = float(1).sub(smoothstep(bandW.mul(0.5), bandW, abs(s.sub(center))));
   // 泡沫碎點：浪花帶內被雜訊切碎
-  const bubbles = smoothstep(0.32, 0.62, valueNoise(xz.mul(22).add(vec2(t.mul(0.6), t.mul(-0.3)))));
+  const bubbles = mix(float(0.6), smoothstep(0.32, 0.62, valueNoise(xz.mul(22).add(vec2(t.mul(0.6), t.mul(-0.3))))), detailFade(xz, 22));
   const trail = smoothstep(0.0, 0.5, center.sub(s)).mul(float(1).sub(smoothstep(0.0, 0.18, center.sub(s))))
     .mul(step(s, center)).mul(bubbles).mul(0.5);             // 浪花後方（靠岸側）殘留的泡沫
   const foamBreath = max(band.mul(mix(float(0.55), float(1), bubbles)), trail).mul(visible);
@@ -110,8 +110,8 @@ function makeWaterMaterial(mats, fieldTex, sideQ) {
   const shoreLine = float(1).sub(smoothstep(0.03, 0.075 + 0.03, s.add(edgeN.mul(0.03))));
   const foam = clamp(max(foamBreath.mul(0.95), shoreLine.mul(0.9)), 0, 1).mul(step(sd, FIELD_SD_RANGE - 0.05));
   const foamTop = foam.mul(float(1).sub(isSide));
-  col = mix(col, srgb(C.water.foam), foamTop);
-  alpha = mix(alpha, float(0.96), foamTop);
+  col = mix(col, srgb(C.water.foam), foamTop.mul(0.92));
+  alpha = mix(alpha, float(0.88), foamTop);   // ART_DIRECTION：浪花白色、透明 0.7–0.85
 
   // ── 側壁（地圖邊緣的玻璃缸感）──
   const sideK = clamp(float(WATER_Y).sub(P.y).div(max(float(WATER_Y).sub(bedY), 0.01)), 0, 1);
@@ -127,16 +127,16 @@ function makeWaterMaterial(mats, fieldTex, sideQ) {
   const H = normalize(L.add(V));
   const ndh = dot(nLocal, H);
   const notFoam = float(1).sub(isSide).mul(float(1).sub(foamTop));
-  const sheen = smoothstep(0.86, 0.95, ndh).mul(0.16).mul(notFoam);
+  const sheen = smoothstep(0.9, 0.965, ndh).mul(0.1).mul(notFoam).mul(float(1).sub(deepK.mul(0.6)));
   col = col.add(vec3(sheen));
   const GS = 9.0; // 碎光格子密度（每 unit）
   const gc = floor(xz.mul(GS));
   const gh = hash12(gc);
   const gp = fract(xz.mul(GS)).sub(0.5).sub(vec2(hash12(gc.add(7.1)), hash12(gc.add(3.3))).sub(0.5).mul(0.6));
-  const flick = smoothstep(0.82, 0.98, sin(t.mul(gh.mul(2.5).add(1.5)).add(gh.mul(60))));
+  const flick = smoothstep(0.9, 0.99, sin(t.mul(gh.mul(2.5).add(1.5)).add(gh.mul(60))));
   const dotShape = float(1).sub(smoothstep(0.0, 0.11, length(vec2(gp.x.mul(0.6), gp.y))));
   const glint = dotShape.mul(flick).mul(smoothstep(0.83, 0.93, ndh.add(gh.sub(0.5).mul(0.06))))
-    .mul(notFoam).mul(smoothstep(0.08, 0.3, s));
+    .mul(notFoam).mul(smoothstep(0.08, 0.3, s)).mul(float(1).sub(deepK.mul(0.75)));
 
   // ── 量子世界：整個水面淡出 ──
   const keep = float(1).sub(sideQ);

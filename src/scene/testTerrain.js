@@ -51,8 +51,8 @@ export function mountSceneTerrain(ctx, opts = {}) {
     }
     ui.seed = String(seed);
     out.map = map; out.seed = seed;
-    view.buildMap(map, seed);
     ctx.world.setMap(map);
+    view.buildMap(map, seed);
     if (opts.movePlayer !== false && ctx.player) {
       const sp = firstMapSpawn(map);
       ctx.player.gx = sp.gx; ctx.player.gy = sp.gy;

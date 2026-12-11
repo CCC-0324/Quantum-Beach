@@ -20,8 +20,10 @@ import { SCENE_COLORS as C } from './palette.js';
 import { srgb, toLinear, finalizeMaterial } from './tslUtil.js';
 
 const PX = 39.6; // v1.1 像素 / unit
+/** 3D 版放大倍率：深海水面比 v1.1 的平塗色亮且有波紋，原尺寸太小看不清楚 */
+const SCALE = 1.3;
 /** 漩渦外半徑（world unit） */
-export const WHIRLPOOL_RADIUS = 14 / PX;
+export const WHIRLPOOL_RADIUS = (14 * SCALE) / PX;
 const QUAD = WHIRLPOOL_RADIUS * 2 * 1.35;
 
 function makeWhirlpoolMaterial(mats, uFade, uNow) {
@@ -29,7 +31,7 @@ function makeWhirlpoolMaterial(mats, uFade, uNow) {
   m.depthWrite = false;
   m.transparent = true;
   // uv → 以中心為原點、單位 = px（v1.1 尺度）
-  const R = QUAD / 2 * PX;
+  const R = (QUAD / 2 * PX) / SCALE;                 // quad 半徑（v1.1 px）
   const p = uv().sub(0.5).mul(2 * R);
   const r = length(p);
   const th = atan(p.y, p.x);
@@ -42,20 +44,20 @@ function makeWhirlpoolMaterial(mats, uFade, uNow) {
     const f = ring / 5;
     const rr = 3 + f * 11;
     const w = (2 + f * 2) * 0.5;
-    const a = (0.25 + 0.35 * (1 - f)) * 0.8 * 0.9;
+    const a = Math.min(1, (0.25 + 0.35 * (1 - f)) * 0.8 * 0.9 * 1.3);
     ringA = max(ringA, float(1).sub(smoothstep(w * 0.6, w + 0.6, abs(r.sub(rr)))).mul(a));
   }
   // 底色：圈內淡淡的暗色填滿（3D 版補一層，讓漩渦在亮水面上讀得出來）
-  const fill = float(1).sub(smoothstep(9, 15, r)).mul(0.28);
+  const fill = float(1).sub(smoothstep(9, 15, r)).mul(0.4);
   let col = srgb(C.whirlpool.dark);
   let alpha = max(ringA, fill);
 
   // 螺旋臂：角度 = armOff + t·3π、半徑 = 1 + 12t  →  t = (r − 1)/12
   const tArm = clamp(r.sub(1).div(12), 0, 1);
   const phase = th.sub(rot).sub(tArm.mul(Math.PI * 3));
-  const arm = pow(cos(phase.mul(4)).mul(0.5).add(0.5), float(26))
+  const arm = pow(cos(phase.mul(4)).mul(0.5).add(0.5), float(12))
     .mul(smoothstep(0.5, 1.5, r)).mul(float(1).sub(smoothstep(12.5, 13.8, r)));
-  const armA = arm.mul(0.55 * 0.95);
+  const armA = arm.mul(0.85);
   col = mix(col, srgb(C.whirlpool.arm), armA.div(max(alpha.add(armA), 0.001)));
   alpha = alpha.add(armA.mul(float(1).sub(alpha)));
 

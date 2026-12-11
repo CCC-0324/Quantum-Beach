@@ -23,7 +23,7 @@ import {
 import { buildTerrainGeometry, TERRAIN_GROUPS } from './terrainGeometry.js';
 import { SCENE_COLORS as C, QUANTUM_TOP } from './palette.js';
 import {
-  srgb, toLinear, luma, hash12, hash22, valueNoise, fbm3, worley2, fieldUV, decodeSD, sat, finalizeMaterial,
+  srgb, toLinear, luma, hash12, hash22, valueNoise, fbm3, worley2, fieldUV, decodeSD, finalizeMaterial, detailFade,
 } from './tslUtil.js';
 import { FIELD_SD_RANGE, FIELD_DEPTH_RANGE } from './fields.js';
 
@@ -80,11 +80,11 @@ function makeTerrainMaterial(mats, group, fieldTex, sideQ) {
 
   if (group === 'sand') {
     const top0 = srgb(C.sand.top).add(off);
-    const g = hash12(floor(xz.mul(64)));
-    const fine = valueNoise(xz.mul(70)).sub(0.5).mul(0.07);
-    const grains = step(0.94, g).mul(-0.11).add(step(g, 0.035).mul(0.07));
+    const g = hash12(floor(xz.mul(26)));
+    const fine = valueNoise(xz.mul(30)).sub(0.5).mul(0.07).mul(detailFade(xz, 30));
+    const grains = step(0.93, g).mul(-0.1).add(step(g, 0.04).mul(0.06)).mul(detailFade(xz, 26));
     const r = sin(dot(xz, vec2(0.83, 0.55)).mul(34).add(valueNoise(xz.mul(2.2)).mul(5.0)));
-    const ripple = smoothstep(0.55, 1.0, r).mul(0.05).sub(smoothstep(-1.0, -0.55, r).mul(0.025));
+    const ripple = smoothstep(0.55, 1.0, r).mul(0.05).sub(smoothstep(-1.0, -0.55, r).mul(0.025)).mul(detailFade(xz, 8));
     // 濕沙：靠海約半格逐漸變深；邊緣以雜訊打散，岸邊最後一小段更深（剛被浪打濕）
     const wetD = sdLand.negate().add(valueNoise(xz.mul(3.3)).sub(0.5).mul(0.22));
     const wet = float(1).sub(smoothstep(0.08, 0.78, wetD)).mul(step(sdLand, 0.08))
@@ -102,7 +102,7 @@ function makeTerrainMaterial(mats, group, fieldTex, sideQ) {
     const top0 = srgb(C.grass.top).add(off);
     const mott = fbm3(xz.mul(1.25));
     const patch = smoothstep(0.32, 0.7, mott);
-    const fine = valueNoise(xz.mul(42)).sub(0.5).mul(0.09);
+    const fine = valueNoise(xz.mul(22)).sub(0.5).mul(0.09).mul(detailFade(xz, 22));
     let col = mix(top0.mul(0.9), top0.mul(1.1).add(vec3(0.02, 0.03, 0.0)), patch).mul(float(1).add(fine));
     // 蕨葉紋：每 0.6u 一格，一根主莖 + 3 片側葉（v1.1 PATTERN_STYLE[2] = 12% 深綠）
     const cs = 1 / 0.6;
@@ -122,11 +122,11 @@ function makeTerrainMaterial(mats, group, fieldTex, sideQ) {
       d = d.min(sdSegment(lp, base, base.add(nrm.mul(0.11 * s))));
     }
     const fernOn = step(0.35, hash12(cell.add(vec2(7.0, 3.0)))); // 部分格子沒有蕨葉
-    const fern = float(1).sub(smoothstep(0.018, 0.036, d)).mul(fernOn);
+    const fern = float(1).sub(smoothstep(0.018, 0.036, d)).mul(fernOn).mul(detailFade(xz, 16));
     col = mix(col, srgb(C.grass.vein), fern.mul(0.16));
     // 靠沙地邊緣的零星沙點
     const nearSand = float(1).sub(smoothstep(0.0, 0.36, sdSand));
-    const spk = step(float(1).sub(nearSand.mul(0.3)), hash12(floor(xz.mul(27))));
+    const spk = step(float(1).sub(nearSand.mul(0.3)), hash12(floor(xz.mul(20)))).mul(detailFade(xz, 20).mul(0.6).add(0.4));
     const topCol = mix(col, srgb(C.sand.top).mul(0.97), spk.mul(0.9));
     const side = mix(srgb(C.grass.side).add(off), srgb(C.grass.soil), smoothstep(0.22, 0.5, below))
       .mul(wallAO).mul(float(1).add(strata).add(fine.mul(0.5)));
@@ -139,9 +139,9 @@ function makeTerrainMaterial(mats, group, fieldTex, sideQ) {
     const w = worley2(xz.mul(3.1));
     const edge = w.y.sub(w.x);
     const crackMask = smoothstep(0.42, 0.62, valueNoise(xz.mul(1.6).add(vec2(9.1, 2.3))));
-    const crack = float(1).sub(smoothstep(0.0, 0.055, edge)).mul(crackMask);
-    const sp = hash12(floor(xz.mul(30)));
-    const specks = step(0.9, sp).mul(-0.12).add(step(sp, 0.06).mul(0.07));
+    const crack = float(1).sub(smoothstep(0.0, 0.055, edge)).mul(crackMask).mul(detailFade(xz, 24).mul(0.6).add(0.4));
+    const sp = hash12(floor(xz.mul(16)));
+    const specks = step(0.9, sp).mul(-0.12).add(step(sp, 0.06).mul(0.07)).mul(detailFade(xz, 16));
     const mott = fbm3(xz.mul(2.1)).sub(0.5).mul(0.14);
     let col = top0.mul(float(1).add(mott).add(specks));
     col = mix(col, srgb(C.stone.crack), crack.mul(0.45));
@@ -154,8 +154,8 @@ function makeTerrainMaterial(mats, group, fieldTex, sideQ) {
     const deepK = smoothstep(0.45, 1.35, depth);
     const bed = mix(srgb(C.seabed.shallow), srgb(C.seabed.deep), deepK);
     const r = sin(dot(xz, vec2(0.6, 0.8)).mul(21).add(valueNoise(xz.mul(3.0)).mul(4.0)));
-    const tex = float(1).add(r.mul(0.045)).add(valueNoise(xz.mul(60)).sub(0.5).mul(0.06))
-      .add(step(0.95, hash12(floor(xz.mul(18)))).mul(-0.12));
+    const tex = float(1).add(r.mul(0.045)).add(valueNoise(xz.mul(24)).sub(0.5).mul(0.06).mul(detailFade(xz, 24)))
+      .add(step(0.95, hash12(floor(xz.mul(14)))).mul(-0.12).mul(detailFade(xz, 14)));
     // 焦散光紋（一般世界的淺海）：兩層 domain-warp 的 Worley 邊緣，交會處更亮，整體再以低頻雜訊打散
     const t = U.uTime.mul(0.001);
     const p = xz.mul(2.1);
@@ -174,7 +174,8 @@ function makeTerrainMaterial(mats, group, fieldTex, sideQ) {
     // 水下吸收：越深越偏青藍（讓上方半透明水面的顏色更飽和）
     const absorb = mix(vec3(1, 1, 1), vec3(0.5, 0.8, 0.92), smoothstep(0.0, 0.45, depth));
     const topCol = bed.mul(tex).mul(absorb).add(vec3(0.8, 1.0, 0.95).mul(caus.mul(0.34).mul(causAmt)));
-    const side = mix(srgb(C.seabed.side), srgb(C.seabed.deep).mul(0.8), smoothstep(0.2, 1.2, below)).mul(wallAO).mul(float(1).add(strata));
+    const side = mix(srgb(C.seabed.side), srgb(C.seabed.deep).mul(0.8), smoothstep(0.2, 1.2, below)).mul(wallAO).mul(float(1).add(strata))
+      .mul(mix(vec3(1, 1, 1), vec3(0.45, 0.72, 0.88), smoothstep(0.0, 0.45, depth)));
     colN = mix(mix(topCol, side, isWall), srgb(C.base), isBottom);
     refN = bed;
     // 量子世界：水格是平地，淺海亮紫、深海深紫黑；紋理只保留沙紋明暗（不含焦散）

@@ -32,16 +32,16 @@ export const V1_PATTERN_STYLE = Object.freeze({
   '3': 'rgba(90,100,130,0.15)',
 });
 
-/** 3D 版場景色票（sRGB hex；暫定、可調，與 docs/modules/m2-scene.md 同步） */
+/** 3D 版場景色票（sRGB hex；頂面以 docs/ART_DIRECTION.md § 2.1 的 3D 基本色為準） */
 export const SCENE_COLORS = Object.freeze({
   sand: {
-    top: '#f5dfa0',        // v1.1 COLOR[1].top
+    top: '#f2d79b',        // ART_DIRECTION 2.1 的 3D 基本色（v1.1 COLOR[1].top #f5dfa0）
     wet: '#c9a96e',        // 靠海濕沙
     side: '#e2c58a',       // 側面本色（光照再壓暗）
     grainDark: '#b8975e',
   },
   grass: {
-    top: '#5cd67a',        // v1.1 COLOR[2].top
+    top: '#62c97c',        // ART_DIRECTION 3D 基本色（v1.1 COLOR[2].top #5cd67a）
     light: '#7fe08e',
     dark: '#3fb862',
     vein: '#145a28',       // v1.1 PATTERN_STYLE[2] 的顏色
@@ -49,20 +49,20 @@ export const SCENE_COLORS = Object.freeze({
     soil: '#8c6a43',       // 側面下方土層
   },
   stone: {
-    top: '#c8cdd4',        // v1.1 COLOR[3].top
+    top: '#bcc2ca',        // ART_DIRECTION 3D 基本色（v1.1 COLOR[3].top #c8cdd4）
     crack: '#5a6482',      // v1.1 PATTERN_STYLE[3] 的顏色
     side: '#aab0ba',
   },
   seabed: {
-    shallow: '#e3cf98',    // 淺海海床（沙）
-    deep: '#2f5a74',       // 深海海床
+    shallow: '#d9c38d',    // 淺海海床（ART_DIRECTION）
+    deep: '#2c4a5a',       // 深海海床（ART_DIRECTION）
     side: '#b49c6c',
   },
   base: '#4a3a2a',         // 底座底面
   water: {
     shore: '#8fe6f2',      // 岸邊極淺處
-    shallow: '#38bdf8',    // v1.1 COLOR[0].top
-    deep: '#0d2f5e',       // 接近 v1.1 COLOR[-1].top，略提亮以利 toon
+    shallow: '#38bdf8',    // v1.1 COLOR[0].top（ART_DIRECTION 同）
+    deep: '#1b4f7a',       // ART_DIRECTION 深海水色（v1.1 COLOR[-1].top #0b2f52）
     foam: '#ffffff',
   },
   sparkle: '#fffbe6',      // v1.1 rgba(230,230,220)，提亮給 bloom

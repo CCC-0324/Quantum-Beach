@@ -65,11 +65,11 @@ function pickTiles(map, n, pred) {
   return out;
 }
 
-function applyMap(map, seed, ctx, movePlayer = true) {
+function applyMap(map, seed, ctx, movePlayer = !params.has('player')) {
   current = { map, seed };
   ui.seed = String(seed);
-  scene.buildMap(map, seed);
   ctx.world.setMap(map);
+  scene.buildMap(map, seed);
   if (movePlayer) { const sp = firstMapSpawn(map); ctx.player.gx = sp.gx; ctx.player.gy = sp.gy; }
   applyWhirlpool();
   applyHints();

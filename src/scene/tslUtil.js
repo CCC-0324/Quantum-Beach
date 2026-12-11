@@ -3,7 +3,7 @@
 // ═══════════════════════════════════════════════════════════════════════════
 import { Color } from 'three/webgpu';
 import {
-  Fn, float, vec2, vec3, fract, floor, sin, dot, mix, max, min, sqrt, pow, clamp,
+  Fn, float, vec2, vec3, fract, floor, sin, dot, mix, max, min, sqrt, pow, clamp, fwidth, smoothstep,
 } from 'three/tsl';
 import { COLS, ROWS, HALF_COLS, HALF_ROWS } from '../core/units.js';
 import { hexToRGB } from './palette.js';
@@ -69,6 +69,16 @@ export const fieldUV = (xz) => vec2(
 
 /** 0..1 編碼的有號距離 → 格（範圍 ±range） */
 export const decodeSD = (v, range) => v.sub(0.5).mul(2 * range);
+
+/**
+ * 細節淡出係數（ART_DIRECTION：高頻細節縮小後會閃爍）。
+ * freq = 每 unit 的格數；當一格小於約 4 px 時開始淡出、小於約 1.7 px 時完全消失。
+ * @param {any} xz  world/靜止座標 xz（fragment）
+ */
+export const detailFade = (xz, freq) => {
+  const upp = fwidth(xz.x).add(fwidth(xz.y)).mul(0.5); // unit / pixel
+  return float(1).sub(smoothstep(0.25, 0.6, upp.mul(freq)));
+};
 
 /** 夾在 0..1 */
 export const sat = (x) => clamp(x, 0, 1);

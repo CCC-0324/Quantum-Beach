@@ -155,7 +155,7 @@ export function createHighlight(ctx) {
       brackets.setMatrixAt(nb, M);
       const [r, g, b, a] = style.rgba;
       bColor.setXYZW(nb, lin(r), lin(g), lin(b), a);
-      bShape.setXY(nb, style.arm, (style.widthPx / PX) * 0.5 * 1.15);
+      bShape.setXY(nb, style.arm, (style.widthPx / PX) * 0.5 * 1.4); // 3D 版略加粗（tilt-shift 會糊掉細線）
       nb++;
       if (withArrow && style.arrowFill) {
         // 箭頭上緣 = 菱形上角（HH = 14 px）再往上 18 px

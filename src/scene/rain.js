@@ -103,7 +103,7 @@ export function createRain(ctx, tex) {
     const len = lenPx.div(PX_V);
     const V = vec3(CAMERA_OFFSET_DIR.x, CAMERA_OFFSET_DIR.y, CAMERA_OFFSET_DIR.z);
     const side = normalize(cross(dir, V));
-    const width = 1.3 / PX;
+    const width = 1.6 / PX;
     const show = step(L.lottery, uDensity).mul(L.valid);
     const P = head.sub(dir.mul(len.mul(corner.x))).add(side.mul(corner.y.mul(width * 0.5)));
     // 不顯示的雨滴縮成一點
@@ -213,7 +213,8 @@ export function createRain(ctx, tex) {
       // 雨滴比例平滑變化；每滴雨只在週期開始時抽籤 → 不會在半空中消失
       const targetDensity = want / RAIN_MAX;
       density += (targetDensity - density) * Math.min(1, k * 2);
-      const n = alpha > 0 ? Math.min(RAIN_MAX, Math.ceil(Math.max(density, targetDensity) * RAIN_MAX) + 8) : 0;
+      // 全部 instance 都畫（640 條 quad 的成本可忽略），每滴雨是否出現由 shader 依 density 抽籤
+      const n = alpha > 0 ? RAIN_MAX : 0;
       streaks.count = n;
       splashes.count = n;
       streaks.visible = splashes.visible = n > 0;
