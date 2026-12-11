@@ -80,7 +80,11 @@ export const sat = (x) => clamp(x, 0, 1);
  */
 export function finalizeMaterial(mats, m, { colorNode, emissiveNode, ...adoptOpts }) {
   if (!m.emissive) m.emissive = new Color(0x000000);
+  // MeshBasicNodeMaterial（unlit）沒有 emissiveIntensity：若讓 three 走預設的
+  // materialEmissive（color × emissiveIntensity）會得到 NaN，bloom 的 MRT 會把整個畫面染黑。
+  // 一律給明確的 emissiveNode。
+  if (m.emissiveIntensity === undefined) m.emissiveIntensity = 1;
   if (colorNode) m.colorNode = colorNode;
-  if (emissiveNode) m.emissiveNode = emissiveNode;
+  m.emissiveNode = emissiveNode || vec3(0, 0, 0);
   return mats.adopt(m, { outline: false, ...adoptOpts });
 }

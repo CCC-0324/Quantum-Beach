@@ -85,11 +85,14 @@ function makeTerrainMaterial(mats, group, fieldTex, sideQ) {
     const grains = step(0.94, g).mul(-0.11).add(step(g, 0.035).mul(0.07));
     const r = sin(dot(xz, vec2(0.83, 0.55)).mul(34).add(valueNoise(xz.mul(2.2)).mul(5.0)));
     const ripple = smoothstep(0.55, 1.0, r).mul(0.05).sub(smoothstep(-1.0, -0.55, r).mul(0.025));
-    const wet = float(1).sub(smoothstep(0.02, 0.55, sdLand.negate())).mul(step(sdLand, 0.05));
+    // 濕沙：靠海約半格逐漸變深；邊緣以雜訊打散，岸邊最後一小段更深（剛被浪打濕）
+    const wetD = sdLand.negate().add(valueNoise(xz.mul(3.3)).sub(0.5).mul(0.22));
+    const wet = float(1).sub(smoothstep(0.08, 0.78, wetD)).mul(step(sdLand, 0.08))
+      .add(float(1).sub(smoothstep(0.0, 0.12, wetD)).mul(0.35)).min(1);
     const nearGrass = float(1).sub(smoothstep(0.0, 0.8, sdGrass)).mul(0.03);
     const dry = top0.mul(float(1).add(fine).add(grains).add(nearGrass).add(ripple.mul(float(1).sub(wet))));
     const wetC = srgb(C.sand.wet).add(off.mul(0.6)).mul(float(1).add(fine.mul(0.6)).add(grains.mul(0.5)));
-    const topCol = mix(dry, wetC, wet.mul(0.85));
+    const topCol = mix(dry, wetC, wet.mul(0.8));
     const side = mix(srgb(C.sand.side), srgb('#a3804f'), smoothstep(0.35, 1.3, below)).add(off)
       .mul(wallAO).mul(float(1).add(strata).add(fine.mul(0.5)));
     colN = mix(mix(topCol, side, isWall), srgb(C.base), isBottom);
@@ -153,16 +156,24 @@ function makeTerrainMaterial(mats, group, fieldTex, sideQ) {
     const r = sin(dot(xz, vec2(0.6, 0.8)).mul(21).add(valueNoise(xz.mul(3.0)).mul(4.0)));
     const tex = float(1).add(r.mul(0.045)).add(valueNoise(xz.mul(60)).sub(0.5).mul(0.06))
       .add(step(0.95, hash12(floor(xz.mul(18)))).mul(-0.12));
-    // 焦散光紋（一般世界的淺海）
+    // 焦散光紋（一般世界的淺海）：兩層 domain-warp 的 Worley 邊緣，交會處更亮，整體再以低頻雜訊打散
     const t = U.uTime.mul(0.001);
-    const p = xz.mul(2.4);
-    const w1 = worley2(p.add(vec2(sin(t.mul(0.7).add(p.y.mul(0.9))), cos(t.mul(0.6).add(p.x.mul(0.8)))).mul(0.35)).add(t.mul(0.12)));
-    const w2 = worley2(p.mul(1.37).add(vec2(cos(t.mul(0.5).add(p.y)), sin(t.mul(0.8).add(p.x))).mul(0.3)).sub(t.mul(0.09)));
-    const c1 = float(1).sub(smoothstep(0.0, 0.13, w1.y.sub(w1.x)));
-    const c2 = float(1).sub(smoothstep(0.0, 0.13, w2.y.sub(w2.x)));
-    const caus = max(c1.mul(0.85), c2.mul(0.6));
-    const causAmt = float(1).sub(smoothstep(0.3, 1.15, depth)).mul(float(1).sub(isWall)).mul(float(1).sub(isBottom));
-    const topCol = bed.mul(tex).add(vec3(0.85, 1.0, 0.95).mul(caus.mul(0.42).mul(causAmt)));
+    const p = xz.mul(2.1);
+    const warp = vec2(
+      valueNoise(p.mul(0.7).add(vec2(t.mul(0.25), 0.0))),
+      valueNoise(p.mul(0.7).add(vec2(5.2, t.mul(-0.2)))),
+    ).sub(0.5).mul(1.6);
+    const w1 = worley2(p.add(warp).add(vec2(t.mul(0.15), t.mul(0.05))));
+    const w2 = worley2(p.mul(1.31).sub(warp.mul(0.8)).add(vec2(t.mul(-0.07), t.mul(0.13))));
+    const e1 = float(1).sub(smoothstep(0.0, 0.3, w1.y.sub(w1.x)));
+    const e2 = float(1).sub(smoothstep(0.0, 0.3, w2.y.sub(w2.x)));
+    const c1 = e1.mul(e1), c2 = e2.mul(e2);
+    const patchy = smoothstep(0.2, 0.8, valueNoise(xz.mul(0.6).add(vec2(t.mul(0.05), 0.0)))).mul(0.55).add(0.45);
+    const caus = c1.mul(0.5).add(c2.mul(0.4)).add(c1.mul(c2).mul(0.9)).mul(patchy);
+    const causAmt = float(1).sub(smoothstep(0.3, 1.1, depth)).mul(float(1).sub(isWall)).mul(float(1).sub(isBottom));
+    // 水下吸收：越深越偏青藍（讓上方半透明水面的顏色更飽和）
+    const absorb = mix(vec3(1, 1, 1), vec3(0.5, 0.8, 0.92), smoothstep(0.0, 0.45, depth));
+    const topCol = bed.mul(tex).mul(absorb).add(vec3(0.8, 1.0, 0.95).mul(caus.mul(0.34).mul(causAmt)));
     const side = mix(srgb(C.seabed.side), srgb(C.seabed.deep).mul(0.8), smoothstep(0.2, 1.2, below)).mul(wallAO).mul(float(1).add(strata));
     colN = mix(mix(topCol, side, isWall), srgb(C.base), isBottom);
     refN = bed;
@@ -261,5 +272,3 @@ export function createTerrain(ctx, tex) {
     },
   };
 }
-
-export { uniform };

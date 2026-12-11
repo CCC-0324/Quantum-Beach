@@ -15,10 +15,10 @@
 //   wavePhase 與 v1.1 相同：每 60fps 幀 +0.04 → uTime(ms) × 0.0024。
 // ‧ 量子世界：水面完全不顯示（透明度 × (1 − q)；q = 1 時直接隱藏 mesh）。
 // ═══════════════════════════════════════════════════════════════════════════
-import { BufferGeometry, BufferAttribute, Mesh, Group } from 'three/webgpu';
+import { BufferGeometry, BufferAttribute, Mesh } from 'three/webgpu';
 import {
   attribute, positionGeometry, float, vec2, vec3, vec4, mix, smoothstep, step, texture,
-  sin, cos, dot, normalize, max, min, abs, clamp, transformNormalToView,
+  sin, cos, dot, normalize, max, abs, clamp, floor, fract, length, transformNormalToView,
 } from 'three/tsl';
 import { WATER_Y } from '../core/units.js';
 import { SUN_DIRECTION } from '../render/lighting.js';
@@ -85,7 +85,7 @@ function makeWaterMaterial(mats, fieldTex, sideQ) {
   const deepC = srgb(C.water.deep).add(vec3(10, 20, 10).div(255).mul(vD));
   let col = mix(mix(srgb(C.water.shore), shallowC, shallowK), deepC, deepK);
   col = col.mul(float(1).add(hsum.mul(1.2)));
-  let alpha = mix(mix(float(0.34), float(0.62), shallowK), float(0.9), deepK);
+  let alpha = mix(mix(float(0.42), float(0.72), shallowK), float(0.92), deepK);
 
   // ── 浪花 ──
   // 沿岸分段的呼吸參數（低頻雜訊 → 連續、但每段不同）
@@ -119,19 +119,29 @@ function makeWaterMaterial(mats, fieldTex, sideQ) {
   col = mix(col, sideCol, isSide);
   alpha = mix(alpha, mix(float(0.55), float(0.85), sideK), isSide);
 
-  // ── 高光（half-vector；toon 式硬邊，自發光進 bloom）──
+  // ── 高光 ──
+  // 1) 柔和反光：波面朝向 half-vector 時略微提亮（畫在底色裡，不進 bloom）
+  // 2) 閃爍碎光：細格子裡的小亮點，只在波面朝向太陽的地方、隨機閃一下（自發光，進 bloom）
   const L = vec3(SUN_DIRECTION.x, SUN_DIRECTION.y, SUN_DIRECTION.z);
   const V = vec3(CAMERA_OFFSET_DIR.x, CAMERA_OFFSET_DIR.y, CAMERA_OFFSET_DIR.z);
   const H = normalize(L.add(V));
   const ndh = dot(nLocal, H);
-  const glint = smoothstep(0.905, 0.925, ndh).mul(0.55)
-    .add(smoothstep(0.93, 0.94, ndh).mul(0.6))
-    .mul(float(1).sub(isSide)).mul(float(1).sub(foamTop)).mul(smoothstep(0.08, 0.3, s));
+  const notFoam = float(1).sub(isSide).mul(float(1).sub(foamTop));
+  const sheen = smoothstep(0.86, 0.95, ndh).mul(0.16).mul(notFoam);
+  col = col.add(vec3(sheen));
+  const GS = 9.0; // 碎光格子密度（每 unit）
+  const gc = floor(xz.mul(GS));
+  const gh = hash12(gc);
+  const gp = fract(xz.mul(GS)).sub(0.5).sub(vec2(hash12(gc.add(7.1)), hash12(gc.add(3.3))).sub(0.5).mul(0.6));
+  const flick = smoothstep(0.82, 0.98, sin(t.mul(gh.mul(2.5).add(1.5)).add(gh.mul(60))));
+  const dotShape = float(1).sub(smoothstep(0.0, 0.11, length(vec2(gp.x.mul(0.6), gp.y))));
+  const glint = dotShape.mul(flick).mul(smoothstep(0.83, 0.93, ndh.add(gh.sub(0.5).mul(0.06))))
+    .mul(notFoam).mul(smoothstep(0.08, 0.3, s));
 
   // ── 量子世界：整個水面淡出 ──
   const keep = float(1).sub(sideQ);
   const colorNode = vec4(toLinear(col), alpha.mul(keep));
-  const emissiveNode = vec3(1.0, 0.98, 0.9).mul(glint.mul(0.85)).mul(keep);
+  const emissiveNode = vec3(1.0, 0.98, 0.9).mul(glint.mul(1.1)).mul(keep);
   return finalizeMaterial(mats, m, { colorNode, emissiveNode, darkAnchor: positionGeometry.xz });
 }
 
@@ -194,5 +204,3 @@ export function createWater(ctx, tex) {
     },
   };
 }
-
-export { Group };
