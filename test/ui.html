@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>M10 UI 測試台 · Quantum-Beach</title>
+<!--
+  M10 UI 測試台：在 3D 場景上疊 UI，用右側 GUI 切換各種狀態。
+  需用 HTTP 開啟（ES module 不能走 file://），在 repo 根目錄執行：
+    python3 -m http.server 8000     → http://localhost:8000/test/ui.html
+  網址參數：
+    ?preset=hud|blocked|title|title-ready|title-error|savecode|icons3d|empty
+    &gui=0   隱藏 GUI      &log=0   隱藏事件紀錄
+  注意：M1 engine 的 demo 場景尚未合併，這裡先用頁內的替代微縮場景（buildStandInStage）；
+       engine 合併後把 buildStandInStage 換成 engine demo 即可，UI 部分不需修改。
+-->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.min.js"
+  }
+}
+</script>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0d1f33; }
+  #game { position: fixed; inset: 0; }
+  #game canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  /* GUI 放左側，不擋右上 HUD */
+  .lil-gui.qb-test-gui { position: fixed !important; top: 8px !important; left: 8px !important; right: auto !important; max-height: calc(100% - 16px); overflow: auto; z-index: 100; }
+  #event-log {
+    position: fixed; left: 50%; bottom: 8px; transform: translateX(-50%); z-index: 90; width: min(380px, calc(100% - 140px));
+    margin: 0; padding: 8px 10px; list-style: none; pointer-events: none;
+    font: 11px/1.5 ui-monospace, Menlo, monospace; color: #cfe8ff;
+    background: rgba(8, 18, 32, 0.55); border: 1px solid rgba(200, 230, 255, 0.18); border-radius: 10px;
+    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  }
+  #event-log:empty { display: none; }
+  #event-log li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #event-log b { color: #8fe0ff; font-weight: 600; }
+  /* 「顯示命中區域」：標出所有可互動元素的實際範圍 */
+  .show-hit [data-qb-interactive]:not(.qb-popup):not(.qb-title__input) { outline: 1px dashed #ff4fd8 !important; outline-offset: 0 !important; }
+  #hit-report { position: fixed; right: 8px; bottom: 70px; z-index: 90; font: 11px/1.4 ui-monospace, monospace; color: #ffd0f4; background: rgba(40, 0, 30, 0.6); padding: 6px 8px; border-radius: 8px; pointer-events: none; }
+  #hit-report:empty { display: none; }
+</style>
+</head>
+<body>
+<div id="game"><canvas id="scene"></canvas></div>
+<ul id="event-log" aria-hidden="true"></ul>
+<div id="hit-report"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import GUI from 'lil-gui';
+import { createUI, createModelIconRenderer, UI_EVENTS } from '../src/ui/index.js';
+
+const params = new URLSearchParams(location.search);
+const ITEM_TYPES = ['knife', 'sharp_knife', 'vine', 'yarn', 'laser'];
+
+// ════════════════════════════════════════════════════════════════
+// 替代場景（M1 engine demo 尚未合併）：小島微縮模型
+// ════════════════════════════════════════════════════════════════
+function buildStandInStage(canvas) {
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.05;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x8fc3e3);
+  scene.fog = new THREE.Fog(0x8fc3e3, 60, 110);
+  scene.add(new THREE.HemisphereLight(0xe2f2ff, 0xc9a56b, 1.25));
+  const sun = new THREE.DirectionalLight(0xfff0d6, 2.6);
+  sun.position.set(-14, 26, 10);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(1024, 1024);
+  Object.assign(sun.shadow.camera, { left: -14, right: 14, top: 14, bottom: -14, near: 1, far: 70 });
+  sun.shadow.bias = -0.0008;
+  scene.add(sun);
+
+  const camera = new THREE.PerspectiveCamera(20, 1, 1, 300);
+  const N = 18, half = N / 2;
+  const hash = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); };
+  const tiles = [];
+  for (let gx = 0; gx < N; gx++) for (let gy = 0; gy < N; gy++) {
+    const x = gx - half + 0.5, z = gy - half + 0.5;
+    const d = Math.hypot(x * 1.0, z * 1.25) / half + (hash(gx, gy) - 0.5) * 0.16;
+    let type;
+    if (d > 0.98) type = 'deep';
+    else if (d > 0.78) type = 'shallow';
+    else if (d > 0.5) type = 'sand';
+    else type = hash(gx + 3, gy + 7) > 0.78 ? 'stone' : 'grass';
+    if (type === 'grass' && x > 1.5 && z < -1) type = 'sand';
+    tiles.push({ x, z, type, seed: hash(gx + 11, gy + 5) });
+  }
+  const TILE = {
+    deep: { h: 0.30, y: -0.45, color: 0x2f74a0 },
+    shallow: { h: 0.30, y: -0.32, color: 0x5fb2d2 },
+    sand: { h: 0.55, y: -0.10, color: 0xecd699 },
+    grass: { h: 0.65, y: -0.05, color: 0x8cc265 },
+    stone: { h: 0.72, y: 0.0, color: 0xa3a39a },
+  };
+  const geo = new THREE.BoxGeometry(0.96, 1, 0.96);
+  const water = [];
+  for (const [type, spec] of Object.entries(TILE)) {
+    const list = tiles.filter((t) => t.type === type);
+    const isWater = type === 'deep' || type === 'shallow';
+    const mat = new THREE.MeshStandardMaterial({
+      color: spec.color, roughness: isWater ? 0.25 : 0.9, metalness: 0,
+      transparent: isWater, opacity: isWater ? 0.88 : 1,
+    });
+    const mesh = new THREE.InstancedMesh(geo, mat, list.length);
+    mesh.receiveShadow = true;
+    mesh.castShadow = !isWater;
+    const m = new THREE.Matrix4(), c = new THREE.Color();
+    list.forEach((t, i) => {
+      m.compose(new THREE.Vector3(t.x, spec.y - spec.h / 2 + (isWater ? 0 : t.seed * 0.06), t.z), new THREE.Quaternion(), new THREE.Vector3(1, spec.h, 1));
+      mesh.setMatrixAt(i, m);
+      c.setHex(spec.color).offsetHSL(0, 0, (t.seed - 0.5) * 0.05);
+      mesh.setColorAt(i, c);
+    });
+    scene.add(mesh);
+    if (isWater) water.push({ mesh, list, spec });
+  }
+
+  // 椰子樹
+  const palm = new THREE.Group();
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x9a7448, roughness: 0.95 });
+  for (let i = 0; i < 7; i++) {
+    const seg = new THREE.Mesh(new THREE.CylinderGeometry(0.13 - i * 0.008, 0.16 - i * 0.008, 0.42, 8), trunkMat);
+    seg.position.set(i * i * 0.012, 0.21 + i * 0.4, 0);
+    seg.rotation.z = -i * 0.035;
+    seg.castShadow = true;
+    palm.add(seg);
+  }
+  const frondMat = new THREE.MeshStandardMaterial({ color: 0x4f9b3a, roughness: 0.8, side: THREE.DoubleSide });
+  const crown = new THREE.Group();
+  crown.position.set(0.6, 2.95, 0);
+  for (let i = 0; i < 7; i++) {
+    const frond = new THREE.Mesh(new THREE.ConeGeometry(0.22, 1.7, 4, 1), frondMat);
+    frond.scale.set(1, 1, 0.25);
+    frond.position.set(0, 0, 0);
+    const holder = new THREE.Group();
+    holder.rotation.y = (i / 7) * Math.PI * 2;
+    frond.rotation.z = Math.PI / 2 + 0.45;
+    frond.position.x = 0.75;
+    frond.position.y = -0.25;
+    frond.castShadow = true;
+    holder.add(frond);
+    crown.add(holder);
+  }
+  const coco = new THREE.MeshStandardMaterial({ color: 0x6b4a22, roughness: 0.7 });
+  for (let i = 0; i < 3; i++) {
+    const c = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 8), coco);
+    c.position.set(Math.cos(i * 2.1) * 0.16, -0.18, Math.sin(i * 2.1) * 0.16);
+    crown.add(c);
+  }
+  palm.add(crown);
+  palm.position.set(-2.5, 0.0, -1.5);
+  scene.add(palm);
+
+  // 石頭、貝殼、玩家
+  const pebbleMat = new THREE.MeshStandardMaterial({ color: 0x8f8f88, roughness: 0.85, flatShading: true });
+  [[2.5, 2.5], [3.5, 1.5], [-1.5, 3.5], [4.5, -2.5]].forEach(([x, z], i) => {
+    const p = new THREE.Mesh(new THREE.DodecahedronGeometry(0.2 + i * 0.03, 0), pebbleMat);
+    p.position.set(x, 0.2, z);
+    p.scale.y = 0.65;
+    p.castShadow = true;
+    scene.add(p);
+  });
+  const shell = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.12, 9), new THREE.MeshStandardMaterial({ color: 0xf6e2cf, roughness: 0.5 }));
+  shell.position.set(1.5, 0.12, 4.0);
+  scene.add(shell);
+  const player = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.2, 0.36, 6, 12), new THREE.MeshStandardMaterial({ color: 0xe0775a, roughness: 0.6 }));
+  body.position.y = 0.4;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.17, 16, 12), new THREE.MeshStandardMaterial({ color: 0xf2c7a5, roughness: 0.6 }));
+  head.position.y = 0.88;
+  body.castShadow = head.castShadow = true;
+  player.add(body, head);
+  player.position.set(0.5, 0.0, 1.5);
+  scene.add(player);
+
+  const target = new THREE.Vector3(0.3, 0, 0.6);
+  function resize() {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    // 直向畫面拉遠，讓整座島都在畫面中
+    const dist = 58 * Math.max(1, 1.15 / camera.aspect);
+    // 霧跟著相機距離走，直向畫面拉遠時島不會被霧吃掉
+    scene.fog.near = dist + 4;
+    scene.fog.far = dist + 50;
+    const el = THREE.MathUtils.degToRad(40), az = THREE.MathUtils.degToRad(45);
+    camera.position.set(target.x + dist * Math.cos(el) * Math.sin(az), dist * Math.sin(el), target.z + dist * Math.cos(el) * Math.cos(az));
+    camera.lookAt(target);
+    camera.updateProjectionMatrix();
+  }
+  new ResizeObserver(resize).observe(canvas);
+  resize();
+
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), v = new THREE.Vector3();
+  renderer.setAnimationLoop((ms) => {
+    const t = ms / 1000;
+    for (const { mesh, list, spec } of water) {
+      list.forEach((tile, i) => {
+        v.set(tile.x, spec.y - spec.h / 2 + Math.sin(t * 1.6 + tile.x * 0.9 + tile.z * 0.6) * 0.035, tile.z);
+        s.set(1, spec.h, 1);
+        mesh.setMatrixAt(i, m.compose(v, q, s));
+      });
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+    crown.rotation.z = Math.sin(t * 0.9) * 0.04;
+    player.position.y = Math.abs(Math.sin(t * 2.2)) * 0.03;
+    renderer.render(scene, camera);
+  });
+  return { renderer, scene, camera };
+}
+
+// ════════════════════════════════════════════════════════════════
+// 測試用 stub 模型（驗證 3D 預覽圖流程；M6a 合併後改傳 M6a 的模型）
+// ════════════════════════════════════════════════════════════════
+function makeStubModel(type) {
+  const std = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.6, ...extra });
+  const g = new THREE.Group();
+  if (type === 'knife' || type === 'sharp_knife') {
+    const sharp = type === 'sharp_knife';
+    const shape = new THREE.Shape();
+    if (sharp) { shape.moveTo(0, 1.25); shape.quadraticCurveTo(0.12, 0.4, 0.2, -0.45); shape.lineTo(-0.18, -0.4); shape.quadraticCurveTo(-0.08, 0.4, 0, 1.25); }
+    else { shape.moveTo(0.3, 0.75); shape.quadraticCurveTo(0.42, 0.0, 0.34, -0.5); shape.lineTo(-0.5, -0.4); shape.quadraticCurveTo(-0.1, 0.2, 0.3, 0.75); }
+    const geo = new THREE.ExtrudeGeometry(shape, { depth: 0.16, bevelEnabled: true, bevelThickness: 0.05, bevelSize: 0.05, bevelSegments: 3 });
+    geo.center();
+    const blade = new THREE.Mesh(geo, std(0xd9c592, { roughness: 0.4 }));
+    // 斜立在地上：看得到厚度與倒角
+    blade.rotation.set(-0.55, 0.55, sharp ? -0.35 : -0.2);
+    g.add(blade);
+  } else if (type === 'vine') {
+    const curve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.7, 0, 0.35), new THREE.Vector3(-0.15, 0.06, 0.45), new THREE.Vector3(0.05, 0.12, -0.05),
+      new THREE.Vector3(0.2, 0.06, -0.45), new THREE.Vector3(0.7, 0, -0.35),
+    ]);
+    g.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 64, 0.085, 10, false), std(0x3f8f31)));
+    const leafMat = std(0x5cae45, { side: THREE.DoubleSide });
+    [[0.0, 0.7], [0.5, -0.6]].forEach(([u, rot]) => {
+      const p = curve.getPoint(u + 0.25);
+      const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.3, 18, 10), leafMat);
+      leaf.scale.set(1, 0.2, 0.75);
+      leaf.position.copy(p).add(new THREE.Vector3(0, 0.12, 0));
+      leaf.rotation.set(0.35, rot, 0.2);
+      g.add(leaf);
+    });
+  } else if (type === 'yarn') {
+    const shades = [0x5e3912, 0x8c5a24, 0xa87538, 0xc49a5a, 0x7a4b1c, 0xd8b679];
+    for (let i = 0; i < 9; i++) {
+      const a = (i / 9) * 0.6 - 0.3;
+      const curve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-0.75, 0.02 + (i % 3) * 0.05, a - 0.1), new THREE.Vector3(-0.3, 0.1, a + 0.12),
+        new THREE.Vector3(0.2, 0.06, a - 0.1), new THREE.Vector3(0.75, 0.02 + (i % 2) * 0.06, a + 0.1),
+      ]);
+      g.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 32, 0.025 + (i % 3) * 0.006, 6, false), std(shades[i % shades.length], { roughness: 0.9 })));
+    }
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.045, 8, 24), std(0x3f240b, { roughness: 0.9 }));
+    band.rotation.y = Math.PI / 2;
+    band.position.set(-0.05, 0.08, 0);
+    g.add(band);
+  } else if (type === 'laser') {
+    const sand = std(0xecd699, { roughness: 0.95 });
+    const box = (w, h, d, x, y, z) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), sand); m.position.set(x, y, z); g.add(m); };
+    box(1.2, 0.45, 1.2, 0, 0.225, 0);
+    box(0.8, 0.45, 0.8, 0, 0.675, 0);
+    box(0.4, 0.4, 0.4, 0, 1.1, 0);
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+      box(0.18, 0.16, 0.18, Math.cos(a) * 0.5, 0.53, Math.sin(a) * 0.5);
+    }
+    const glow = new THREE.Mesh(new THREE.SphereGeometry(0.13, 16, 12), new THREE.MeshStandardMaterial({ color: 0xffe27a, emissive: 0xffc83a, emissiveIntensity: 2 }));
+    glow.position.y = 1.42;
+    const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.6, 8), new THREE.MeshBasicMaterial({ color: 0xfff1a8, transparent: true, opacity: 0.85 }));
+    beam.position.y = 1.78;
+    g.add(glow, beam);
+  } else {
+    return null;
+  }
+  return g;
+}
+
+// ════════════════════════════════════════════════════════════════
+// 組裝：場景 + UI + 模擬遊戲端的事件回應
+// ════════════════════════════════════════════════════════════════
+const stage = buildStandInStage(document.getElementById('scene'));
+const logEl = document.getElementById('event-log');
+const bus = new EventTarget();
+const ui = createUI(document.getElementById('game'), bus);
+window.__ui = ui;
+
+const iconRenderers = {
+  shared: createModelIconRenderer({ THREE, renderer: stage.renderer, getModel: makeStubModel }),
+  own: createModelIconRenderer({ THREE, getModel: makeStubModel }),
+};
+
+const P = {
+  inventoryVisible: true,
+  capacity: 7,
+  itemCount: 5,
+  sharpDurability: 7,
+  blocked: false,
+  anchor: 'enabled',
+  net: 'enabled',
+  rabbit: 'disabled',
+  saveCode: true,
+  iconSource: 'svg',
+  fadeMs: 370,
+  flashMs: 660,
+  titleProgress: 1,
+  simulateGame: true,
+  showLog: params.get('log') !== '0',
+  showHitAreas: false,
+};
+
+// 背包物品（依序循環物品種類；尖碎片刀帶耐久度）
+let items = [];
+function buildItems() {
+  items = Array.from({ length: Math.min(P.itemCount, P.capacity) }, (_, i) => {
+    const type = ITEM_TYPES[i % ITEM_TYPES.length];
+    return type === 'sharp_knife' ? { type, durability: P.sharpDurability } : type;
+  });
+}
+function pushInventory() {
+  ui.setInventory(items, P.capacity, { visible: P.inventoryVisible, blocked: P.blocked });
+}
+function pushButtons() {
+  ui.setButtons({ anchor: P.anchor, net: P.net, rabbit: P.rabbit, saveCode: P.saveCode });
+}
+function pushIcons() {
+  ui.setIconProvider(P.iconSource === 'svg' ? null : iconRenderers[P.iconSource].provider);
+}
+
+// 事件紀錄
+const LOG_MAX = 6;
+for (const name of Object.values(UI_EVENTS)) {
+  bus.addEventListener(name, (e) => {
+    const li = document.createElement('li');
+    const b = document.createElement('b');
+    b.textContent = name;
+    li.append(new Date().toLocaleTimeString('zh-TW', { hour12: false }) + ' ', b, ' ' + JSON.stringify(e.detail));
+    logEl.prepend(li);
+    while (logEl.children.length > LOG_MAX) logEl.lastChild.remove();
+  });
+}
+
+// 模擬遊戲端：收到 UI 事件後做出回應（真正的判斷在遊戲邏輯，不在 UI）
+const on = (name, fn) => bus.addEventListener(name, (e) => P.simulateGame && fn(e.detail));
+on(UI_EVENTS.DROP_ITEM, ({ index, blocked }) => {
+  if (blocked) return;
+  items.splice(index, 1);
+  P.itemCount = items.length;
+  pushInventory();
+  gui.controllersRecursive().forEach((c) => c.updateDisplay());
+});
+on(UI_EVENTS.USE_ANCHOR, async () => {
+  await ui.transition(() => new Promise((r) => setTimeout(r, 150)), { inMs: P.fadeMs, outMs: P.fadeMs });
+  ui.setButtons({ anchor: { disabled: true, label: '已在錨定地圖' } });
+  setTimeout(() => ui.setButtons({ anchor: { disabled: false, label: null } }), 2500);
+});
+on(UI_EVENTS.USE_NET, () => {
+  ui.setButtons({ net: 'disabled' });
+  setTimeout(() => ui.setButtons({ net: P.net }), 2500);
+});
+on(UI_EVENTS.USE_RABBIT, () => {
+  ui.flash(P.flashMs);
+  ui.setButtons({ rabbit: 'disabled' });
+  setTimeout(() => ui.setButtons({ rabbit: P.rabbit }), 3000);
+});
+on(UI_EVENTS.START_NEW, () => ui.hideTitle());
+// 測試規則：6 碼以上視為合法紀錄碼，其餘顯示錯誤
+on(UI_EVENTS.SUBMIT_CODE, ({ code }) => (code.length >= 6 ? ui.hideTitle() : ui.showCodeError()));
+on(UI_EVENTS.REQUEST_SAVE_CODE, () => ui.showSaveCode(fakeSaveCode()));
+
+function fakeSaveCode() {
+  const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let seed = P.capacity * 131 + items.length * 17 + 7, out = '';
+  for (let i = 0; i < 8; i++) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; out += A[seed % 32]; }
+  return out;
+}
+
+function simulateLoading(ms = 2200) {
+  const start = performance.now();
+  ui.showTitle({ progress: 0 });
+  (function step() {
+    const p = Math.min(1, (performance.now() - start) / ms);
+    ui.setTitleProgress(p);
+    P.titleProgress = p;
+    if (p < 1) requestAnimationFrame(step);
+  })();
+}
+
+function setHitAreas(on) {
+  ui.el.classList.toggle('show-hit', on);
+  const report = document.getElementById('hit-report');
+  if (!on) { report.textContent = ''; return; }
+  const small = [...ui.el.querySelectorAll('[data-qb-interactive]')]
+    .filter((el) => !el.closest('[hidden]') && !el.matches('.qb-popup, .qb-title__input'))
+    .map((el) => ({ el, r: el.getBoundingClientRect() }))
+    .filter(({ r }) => r.width > 0 && (r.width < 44 || r.height < 44));
+  report.textContent = small.length ? `< 44px：${small.map(({ el, r }) => `${el.className.split(' ')[0]} ${r.width.toFixed(0)}×${r.height.toFixed(0)}`).join('、')}` : '所有可互動元素 ≥ 44px';
+}
+
+// ── GUI ──
+const gui = new GUI({ title: 'M10 UI 測試台', width: 260 });
+gui.domElement.classList.add('qb-test-gui');
+if (params.get('gui') === '0') gui.hide();
+if (innerWidth < 700) gui.close();
+
+const fInv = gui.addFolder('背包');
+fInv.add(P, 'inventoryVisible').name('顯示背包欄').onChange(pushInventory);
+fInv.add(P, 'capacity', 0, 10, 1).name('容量（格）').onChange(() => { buildItems(); pushInventory(); });
+fInv.add(P, 'itemCount', 0, 10, 1).name('物品數').onChange(() => { buildItems(); pushInventory(); });
+fInv.add(P, 'sharpDurability', 0, 10, 1).name('尖碎片刀耐久').onChange(() => { buildItems(); pushInventory(); });
+fInv.add(P, 'blocked').name('無法丟出（紅框）').onChange((v) => ui.setDropBlocked(v));
+fInv.add(P, 'iconSource', { 'SVG 佔位圖': 'svg', '3D（共用場景 renderer）': 'shared', '3D（獨立 renderer）': 'own' }).name('物品圖示').onChange(pushIcons);
+
+const fBtn = gui.addFolder('功能按鈕');
+const BTN = { '可按': 'enabled', '停用': 'disabled', '隱藏': 'hidden' };
+fBtn.add(P, 'anchor', BTN).name('量子錨點').onChange(pushButtons);
+fBtn.add(P, 'net', BTN).name('漁網').onChange(pushButtons);
+fBtn.add(P, 'rabbit', BTN).name('量子兔').onChange(pushButtons);
+fBtn.add(P, 'saveCode').name('紀錄碼按鈕').onChange(pushButtons);
+
+const fFx = gui.addFolder('過場');
+fFx.add(P, 'fadeMs', 0, 2000, 10).name('淡黑時間 ms');
+fFx.add(P, 'flashMs', 100, 3000, 10).name('白閃時間 ms');
+fFx.add({ go: () => ui.fade(true, P.fadeMs) }, 'go').name('淡入黑 fade(true)');
+fFx.add({ go: () => ui.fade(false, P.fadeMs) }, 'go').name('由黑轉回 fade(false)');
+fFx.add({ go: () => ui.transition(() => new Promise((r) => setTimeout(r, 200)), { inMs: P.fadeMs, outMs: P.fadeMs }) }, 'go').name('完整過場 transition()');
+fFx.add({ go: () => ui.flash(P.flashMs) }, 'go').name('白閃 flash()');
+
+const fTitle = gui.addFolder('標題畫面');
+fTitle.add({ go: () => ui.showTitle({ progress: P.titleProgress }) }, 'go').name('showTitle()');
+fTitle.add({ go: () => ui.hideTitle() }, 'go').name('hideTitle()');
+fTitle.add({ go: () => simulateLoading() }, 'go').name('模擬載入（進度 0→1）');
+fTitle.add(P, 'titleProgress', 0, 1, 0.01).name('進度').onChange((p) => ui.setTitleProgress(p)).listen();
+fTitle.add({ go: () => ui.showCodeError() }, 'go').name('showCodeError()');
+
+const fSave = gui.addFolder('紀錄碼');
+fSave.add({ go: () => ui.showSaveCode(fakeSaveCode()) }, 'go').name('showSaveCode()');
+fSave.add({ go: () => ui.hideSaveCode() }, 'go').name('hideSaveCode()');
+
+const fMisc = gui.addFolder('其他');
+fMisc.add(P, 'simulateGame').name('模擬遊戲端回應事件');
+fMisc.add(P, 'showLog').name('顯示事件紀錄').onChange((v) => { logEl.hidden = !v; });
+fMisc.add(P, 'showHitAreas').name('顯示命中區域').onChange(setHitAreas);
+fMisc.add({ go: () => console.table(ui.getState()) }, 'go').name('getState() → console');
+logEl.hidden = !P.showLog;
+
+// ── 預設情境（截圖 / 快速檢視用） ──
+const PRESETS = {
+  hud() { Object.assign(P, { capacity: 10, itemCount: 7, sharpDurability: 2, blocked: false, anchor: 'enabled', net: 'enabled', rabbit: 'disabled', saveCode: true }); },
+  blocked() { PRESETS.hud(); P.capacity = 7; P.itemCount = 5; P.sharpDurability = 7; P.blocked = true; },
+  empty() { Object.assign(P, { capacity: 3, itemCount: 0, anchor: 'enabled', net: 'hidden', rabbit: 'hidden', saveCode: true }); },
+  title() { P.titleProgress = 0.62; ui.showTitle({ progress: 0.62 }); },
+  'title-ready'() { P.titleProgress = 1; ui.showTitle({ progress: 1 }); ui.setTitleCode('QB7XK2MA'); },
+  'title-error'() { P.titleProgress = 1; ui.showTitle({ progress: 1 }); ui.showCodeError(); },
+  savecode() { PRESETS.hud(); ui.showSaveCode('GQB2X7KMAE'); },
+  icons3d() { PRESETS.hud(); P.iconSource = 'shared'; },
+};
+const preset = params.get('preset');
+buildItems();
+if (preset && PRESETS[preset]) PRESETS[preset]();
+buildItems();
+pushInventory();
+pushButtons();
+pushIcons();
+if (!preset) simulateLoading();
+gui.controllersRecursive().forEach((c) => c.updateDisplay());
+window.__test = { P, PRESETS, setHitAreas, iconRenderers, ready: true };
+</script>
+</body>
+</html>
