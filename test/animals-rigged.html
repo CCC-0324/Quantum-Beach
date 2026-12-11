@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>M7a 骨架動物 測試台</title>
+<!-- importmap：版本鎖定，所有頁面必須相同（見 docs/ARCHITECTURE.md §importmap） -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+// M7a 骨架動物測試台：海鷗、螃蟹（含食人蟹）、兔子、鯊魚。
+// 模式與 URL 參數見 src/animals/rigged/bench/bench.js 檔頭；state 契約見 docs/modules/m7a-rigged-animals.md。
+import { createHarness } from '../src/core/harness.js';
+import { setupRiggedBench, buildRiggedBenchGui, makeBenchMap, BENCH_PLAYER } from '../src/animals/rigged/bench/bench.js';
+
+const params = new URLSearchParams(location.search);
+let bench = null;
+
+createHarness({
+  title: 'M7a 骨架動物',
+  zoom: 1.0,
+  map: makeBenchMap(),
+  player: BENCH_PLAYER,
+  async setup(ctx) {
+    bench = await setupRiggedBench(ctx, params);
+    window.bench = bench;
+  },
+  update(dtMs, nowMs) {
+    if (bench) bench.update(dtMs, nowMs);
+  },
+  gui(folder) {
+    buildRiggedBenchGui(folder, bench);
+  },
+});
+</script>
+</body>
+</html>
