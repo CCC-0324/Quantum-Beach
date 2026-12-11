@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>M6b 結構物測試台</title>
+<!-- importmap：版本鎖定，所有頁面必須相同（見 docs/ARCHITECTURE.md §importmap） -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+// ─────────────────────────────────────────────────────────────────────────
+// M6b 結構物測試台
+//   URL 參數（另見 harness 的 ?time= ?zoom= ?player= ?turntable= ?shot=）：
+//     ?preset=overview | levels | walls | collapse | glow
+//     ?show=all | castle | laser | walls | whetstone | anchor | nest | qp   （單一物件置中展示，搭配轉盤）
+//     ?level=1..5   沙堡等級     ?delivered=0..5   纖維堆進度
+// ─────────────────────────────────────────────────────────────────────────
+import { Group, Vector3 } from 'three/webgpu';
+import { createHarness } from '../src/core/harness.js';
+import { assertView } from '../src/core/view.js';
+import { COLS, ROWS, TERRAIN } from '../src/core/units.js';
+import { createStructuresView } from '../src/objects/structures/index.js';
+
+const params = new URLSearchParams(location.search);
+const preset = params.get('preset') || 'overview';
+const show = params.get('show') || 'all';
+const DEFAULT_ZOOM = Number(params.get('zoom')) || 1.75;
+/** 單一物件展示時的縮放 */
+const SHOW_ZOOM = { castle: 3.4, laser: 3.4, walls: 2.6, whetstone: 5, anchor: 5, nest: 5, qp: 4.6 };
+
+// ── 測試地圖：10×10，後方石地、草地，中間大片沙地，前方淺海／深海 ──
+const A = { gx0: 5, gy0: 4, size: 10 };
+function makeMap() {
+  const map = [];
+  for (let gy = 0; gy < ROWS; gy++) map.push(new Array(COLS).fill(TERRAIN.VOID));
+  for (let y = 0; y < A.size; y++) {
+    for (let x = 0; x < A.size; x++) {
+      const s = x + y;
+      let t = TERRAIN.SAND;
+      if (s <= 1) t = TERRAIN.STONE;
+      else if (s <= 3 && x < 6) t = TERRAIN.GRASS;
+      else if (s >= 17) t = TERRAIN.DEEP;
+      else if (s >= 15) t = TERRAIN.SHALLOW;
+      map[A.gy0 + y][A.gx0 + x] = t;
+    }
+  }
+  // 石地多幾格給磨刀石
+  map[A.gy0 + 0][A.gx0 + 2] = TERRAIN.STONE;
+  map[A.gy0 + 2][A.gx0 + 0] = TERRAIN.STONE;
+  return map;
+}
+const L = (lx, ly) => ({ gx: A.gx0 + lx, gy: A.gy0 + ly });
+
+// ── 假狀態（欄位沿用 v1.1；見 docs/modules/m6b-structures.md）──
+function baseState() {
+  const c = L(4, 4);
+  return {
+    sandcastle: { ...c, level: Number(params.get('level')) || 3 },
+    laserActive: false,
+    laserCastle: { ...L(7, 3) },
+    laserBeam: null,
+    sandWalls: [],
+    whetstone: { ...L(1, 0), variant: 0, flipX: false, scale: 1.0 },
+    whetstoneIndicator: null,
+    quantumAnchor: { ...L(8, 6), born: -10000 },
+    seagullNest: { ...L(2, 2) },
+    nestPlan: { nestGx: L(4, 1).gx, nestGy: L(4, 1).gy, delivered: Number(params.get('delivered') ?? 3), builtNest: false },
+    qpSandBlocks: [
+      { ...L(2, 6), count: 1, fadeT: -1 }, { ...L(3, 7), count: 3, fadeT: -1 },
+      { ...L(1, 7), count: 5, fadeT: -1 }, { ...L(2, 8), count: 2, fadeT: -1 },
+    ],
+  };
+}
+/** 預設沙城牆：示範直線、L 彎、T 字、十字接合 */
+function demoWalls(c, born = -10000) {
+  const rel = [[1, 0], [2, 0], [3, 0], [3, 1], [3, 2], [2, 2], [4, 1], [3, -1], [3, -2], [0, 1], [0, 2], [-1, 2], [1, 2]];
+  return rel.map(([dx, dy]) => ({ gx: c.gx + dx, gy: c.gy + dy, born }));
+}
+
+const state = baseState();
+state.sandWalls = demoWalls(state.sandcastle);
+const extraStates = []; // 'levels' 預設用的額外 View 狀態
+
+createHarness({
+  title: 'M6b 結構物',
+  zoom: DEFAULT_ZOOM,
+  map: makeMap(),
+  player: L(5, 5),
+  async setup(ctx) {
+    // 轉盤包裝：harness 轉盤旋轉 stage 的子節點；單一物件展示時把旋轉中心移到該物件
+    const spinner = new Group();
+    const offset = new Group();
+    spinner.add(offset);
+    ctx.stage.add(spinner);
+    ctx.m6b = { spinner, offset, state, views: [] };
+
+    const add = (st) => {
+      const view = assertView(createStructuresView(ctx), 'structures');
+      offset.add(view.object3d);
+      ctx.views.push({ view, state: () => st });
+      ctx.m6b.views.push(view);
+      return view;
+    };
+    const main = add(state);
+
+    if (preset === 'levels') {
+      // 等級一覽：L1–L5 排成一條斜線，另放一座雷射沙堡物件
+      const spots = [L(1, 6), L(3, 5), L(5, 4), L(7, 3), L(8, 6)];
+      state.sandcastle = { ...spots[0], level: 1 };
+      state.sandWalls = [];
+      state.qpSandBlocks = [];
+      state.quantumAnchor = null;
+      state.nestPlan = null;
+      state.seagullNest = null;
+      state.laserCastle = { ...L(5, 7) };
+      state.whetstone = { ...L(1, 0), variant: 1, flipX: false, scale: 1 };
+      for (let lv = 2; lv <= 5; lv++) {
+        const st = { sandcastle: { ...spots[lv - 1], level: lv } };
+        extraStates.push(st);
+        add(st);
+      }
+    } else if (preset === 'walls' || preset === 'collapse') {
+      state.laserCastle = null;
+      state.quantumAnchor = null;
+      state.qpSandBlocks = [];
+      state.sandcastle.level = 2;
+    } else if (preset === 'glow') {
+      state.sandcastle = { ...L(4, 4), level: 5 };
+      state.laserActive = true;
+      state.whetstoneIndicator = { ...state.whetstone };
+    }
+
+    // 預先建好全部網格，截圖前等待
+    await Promise.all(ctx.m6b.views.map((v) => v.prebuild()));
+    applyShow(ctx, show);
+
+    if (preset === 'collapse') {
+      // 讓幾段牆崩塌，停在動畫中段（截圖用）
+      ctx.m6b.collapseAt = ctx.time.nowMs + 300;
+    }
+  },
+  update(dtMs, nowMs, ctx) {
+    const m = ctx.m6b;
+    if (!m) return;
+    if (m.collapseAt && nowMs >= m.collapseAt && !m.collapsed) {
+      m.collapsed = nowMs;
+      const keep = new Set(['1,0', '2,0', '0,1', '0,2']);
+      const c = state.sandcastle;
+      state.sandWalls = state.sandWalls.filter((w) => keep.has(`${w.gx - c.gx},${w.gy - c.gy}`));
+    }
+    if (m.collapsed && nowMs - m.collapsed >= 230 && !ctx.time.paused && params.get('shot') === '1') ctx.time.pause();
+    if (m.lockPlayer) { ctx.player.gx = m.lockPlayer.gx; ctx.player.gy = m.lockPlayer.gy; }
+    // QP 沙塊淡出示範
+    if (m.fadeStart !== undefined) {
+      const t = (nowMs - m.fadeStart) / 500;
+      for (const b of state.qpSandBlocks) b.fadeT = Math.min(1, t);
+      if (t >= 1.6) { for (const b of state.qpSandBlocks) b.fadeT = -1; m.fadeStart = undefined; }
+    }
+  },
+  gui(folder, ctx) {
+    const m = ctx.m6b;
+    const ui = {
+      castle: !!state.sandcastle,
+      level: state.sandcastle?.level ?? 3,
+      laser: state.laserActive,
+      laserObject: !!state.laserCastle,
+      fire() {
+        const src = state.laserActive && state.sandcastle ? state.sandcastle : state.laserCastle;
+        if (src) state.laserBeam = { fromGx: src.gx, fromGy: src.gy, toGx: src.gx + 2, toGy: src.gy + 2, startTime: ctx.time.nowMs };
+      },
+      levelUp() {
+        if (!state.sandcastle) return;
+        // v1.1：沙城牆達標 → 全部崩塌、沙堡升一層
+        state.sandWalls = [];
+        state.sandcastle = { ...state.sandcastle, level: Math.min(5, state.sandcastle.level + 1) };
+        ui.level = state.sandcastle.level;
+        folder.controllersRecursive().forEach((c) => c.updateDisplay());
+      },
+      wallMode: 'off',
+      resetWalls() { state.sandWalls = state.sandcastle ? demoWalls(state.sandcastle, ctx.time.nowMs) : []; },
+      clearWalls() { state.sandWalls = []; },
+      collapseRandom() {
+        if (!state.sandWalls.length) return;
+        const i = Math.floor(Math.random() * state.sandWalls.length);
+        state.sandWalls = state.sandWalls.filter((_, k) => k !== i);
+      },
+      anchor: !!state.quantumAnchor,
+      replant() { state.quantumAnchor = { ...(state.quantumAnchor || L(8, 6)), born: ctx.time.nowMs }; ui.anchor = true; },
+      nest: !!state.seagullNest,
+      delivered: state.nestPlan?.delivered ?? 0,
+      qp: state.qpSandBlocks.length > 0,
+      qpFade() { m.fadeStart = ctx.time.nowMs; },
+      whetstone: !!state.whetstone,
+      variant: state.whetstone?.variant ?? 0,
+      flipX: !!state.whetstone?.flipX,
+      wscale: state.whetstone?.scale ?? 1,
+      hint: !!state.whetstoneIndicator,
+      show,
+      day() { ctx.daynight.setTimeOverride('day'); },
+      dusk() { ctx.daynight.setTimeOverride('dusk'); },
+      night() { ctx.daynight.setTimeOverride('night'); },
+      auto() { ctx.daynight.setTimeOverride(null); },
+    };
+    const savedQP = state.qpSandBlocks.slice();
+
+    const fC = folder.addFolder('沙堡');
+    fC.add(ui, 'castle').name('顯示沙堡').onChange((v) => { state.sandcastle = v ? { ...L(4, 4), level: ui.level } : null; });
+    fC.add(ui, 'level', 1, 5, 1).name('等級').onChange((v) => { if (state.sandcastle) state.sandcastle = { ...state.sandcastle, level: v }; });
+    fC.add(ui, 'levelUp').name('升層（牆全崩 + 光芒）');
+    fC.add(ui, 'laser').name('雷射模式（laserActive）').onChange((v) => { state.laserActive = v; });
+    fC.add(ui, 'laserObject').name('雷射沙堡物件').onChange((v) => { state.laserCastle = v ? { ...L(7, 3) } : null; });
+    fC.add(ui, 'fire').name('射擊（裝置閃亮）');
+
+    const fW = folder.addFolder('沙城牆');
+    fW.add(ui, 'wallMode', { 關閉: 'off', '畫牆（點格子加／減）': 'draw', '崩塌（點牆）': 'collapse' }).name('點擊模式')
+      .onChange((v) => { m.lockPlayer = v === 'off' ? null : { gx: ctx.player.gx, gy: ctx.player.gy }; });
+    fW.add(ui, 'resetWalls').name('示範路徑（直／L／T／十字）');
+    fW.add(ui, 'collapseRandom').name('隨機崩塌一段');
+    fW.add(ui, 'clearWalls').name('全部崩塌');
+    ctx.events.on('harness:pick', ({ gx, gy, type }) => {
+      if (ui.wallMode === 'off') return;
+      const i = state.sandWalls.findIndex((w) => w.gx === gx && w.gy === gy);
+      if (ui.wallMode === 'collapse') { if (i >= 0) state.sandWalls = state.sandWalls.filter((_, k) => k !== i); return; }
+      if (i >= 0) state.sandWalls = state.sandWalls.filter((_, k) => k !== i);
+      else if (type === TERRAIN.SAND && !(state.sandcastle && state.sandcastle.gx === gx && state.sandcastle.gy === gy)) {
+        state.sandWalls = [...state.sandWalls, { gx, gy, born: ctx.time.nowMs }];
+      }
+    });
+    ctx.events.on('sandwall:collapse', (e) => console.debug('[m6b] sandwall:collapse', e));
+    ctx.events.on('sandcastle:levelup', (e) => console.debug('[m6b] sandcastle:levelup', e));
+
+    const fA = folder.addFolder('錨點 / 巢 / 沙塊 / 磨刀石');
+    fA.add(ui, 'anchor').name('量子錨點').onChange((v) => { state.quantumAnchor = v ? { ...L(8, 6), born: -10000 } : null; });
+    fA.add(ui, 'replant').name('重新插入錨點');
+    fA.add(ui, 'nest').name('海鷗巢').onChange((v) => { state.seagullNest = v ? { ...L(2, 2) } : null; });
+    fA.add(ui, 'delivered', 0, 5, 1).name('築巢進度（delivered）').onChange((v) => {
+      state.nestPlan = { nestGx: L(4, 1).gx, nestGy: L(4, 1).gy, delivered: v, builtNest: false };
+    });
+    fA.add(ui, 'qp').name('量子沙塊').onChange((v) => { state.qpSandBlocks = v ? savedQP.map((b) => ({ ...b, fadeT: -1 })) : []; });
+    fA.add(ui, 'qpFade').name('沙塊淡出（0.5 秒）');
+    fA.add(ui, 'whetstone').name('磨刀石').onChange(updWs);
+    fA.add(ui, 'variant', 0, 2, 1).name('磨刀石 variant').onChange(updWs);
+    fA.add(ui, 'flipX').name('磨刀石 flipX').onChange(updWs);
+    fA.add(ui, 'wscale', 0.85, 1.15, 0.01).name('磨刀石 scale').onChange(updWs);
+    fA.add(ui, 'hint').name('磨刀提示框').onChange((v) => { state.whetstoneIndicator = v && state.whetstone ? { gx: state.whetstone.gx, gy: state.whetstone.gy } : null; });
+    function updWs() {
+      state.whetstone = ui.whetstone ? { ...L(1, 0), variant: ui.variant, flipX: ui.flipX, scale: ui.wscale } : null;
+      if (ui.hint && state.whetstone) state.whetstoneIndicator = { gx: state.whetstone.gx, gy: state.whetstone.gy };
+    }
+
+    const fT = folder.addFolder('晝夜 / 展示');
+    fT.add(ui, 'day').name('白天');
+    fT.add(ui, 'dusk').name('黃昏');
+    fT.add(ui, 'night').name('夜晚');
+    fT.add(ui, 'auto').name('自動循環');
+    fT.add(ui, 'show', { 全部: 'all', 沙堡: 'castle', 雷射沙堡: 'laser', 沙城牆: 'walls', 磨刀石: 'whetstone', 錨點: 'anchor', 海鷗巢: 'nest', 量子沙塊: 'qp' })
+      .name('置中展示（配合轉盤）').onChange((v) => applyShow(ctx, v));
+  },
+});
+
+/** 單一物件置中：隱藏其他子 View，旋轉中心移到該物件（harness 轉盤旋轉 stage 子節點） */
+function applyShow(ctx, which) {
+  const { spinner, offset, views } = ctx.m6b;
+  const names = {
+    castle: ['Sandcastle'], laser: ['Sandcastle'], walls: ['SandWalls', 'Sandcastle'], whetstone: ['Whetstone'],
+    anchor: ['QuantumAnchor'], nest: ['SeagullNest'], qp: ['QPSandBlocks'],
+  };
+  const keep = names[which];
+  for (const v of views) {
+    for (const child of v.object3d.children) child.visible = !keep || keep.includes(child.name);
+  }
+  // 展示雷射沙堡時先把一般沙堡收起來（離開時還原）
+  if (which === 'laser' && state.sandcastle) { ctx.m6b.savedCastle = state.sandcastle; state.sandcastle = null; }
+  else if (which !== 'laser' && ctx.m6b.savedCastle) { state.sandcastle = ctx.m6b.savedCastle; ctx.m6b.savedCastle = null; }
+  const cellOf = {
+    castle: state.sandcastle, laser: state.laserCastle, walls: state.sandcastle, whetstone: state.whetstone,
+    anchor: state.quantumAnchor, nest: state.seagullNest, qp: state.qpSandBlocks[0],
+  }[which];
+  // 假玩家標記：harness 每幀會覆寫 marker.visible，所以改藏它的子節點
+  const setMarker = (v) => { for (const c of ctx.marker?.children || []) c.visible = v; };
+  if (!keep || !cellOf) {
+    spinner.position.set(0, 0, 0); offset.position.set(0, 0, 0);
+    setMarker(true);
+    if (ctx.m6b.showing) ctx.cameraRig?.setZoom(DEFAULT_ZOOM);
+    ctx.m6b.showing = false;
+    return;
+  }
+  const p = ctx.world.gridToWorld(cellOf.gx, cellOf.gy, new Vector3());
+  p.y = 0;
+  spinner.position.copy(p);
+  offset.position.copy(p).negate();
+  // 鏡頭放大時會跟隨假玩家（夜晚光圈、tilt-shift 焦點也跟著它）→ 把假玩家移到物件上
+  if (ctx.player) { ctx.player.gx = cellOf.gx; ctx.player.gy = cellOf.gy; }
+  setMarker(false);
+  ctx.cameraRig?.setZoom(Number(params.get('zoom')) || SHOW_ZOOM[which] || 3.6, !ctx.m6b.showing);
+  ctx.m6b.showing = true;
+}
+</script>
+</body>
+</html>
