@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>M1 渲染引擎 · QB 測試台</title>
+<style>
+  html, body { margin:0; height:100%; overflow:hidden; background:#cfe3e6; font-family:'Segoe UI','Noto Sans TC',Arial,sans-serif; }
+  canvas { display:block; width:100vw; height:100vh; touch-action:none; }
+  #note { position:fixed; left:10px; bottom:10px; font-size:12px; color:#23343c; background:rgba(255,255,255,.7); padding:6px 10px; border-radius:8px; max-width:60vw; }
+  body.shot #note { display:none; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="note">M1 渲染引擎：卡通方塊（其中一個有輪廓線）、發光球（不受夜晚遮罩）、全像膠囊。切到夜晚、拖曳假玩家，看 30%／70%／全黑三圈；滾輪縮放、看 tilt-shift。</div>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { createHarness } from '../src/core/harness.js';
+
+if (new URLSearchParams(location.search).has('shot')) document.body.classList.add('shot');
+const geos = [];
+await createHarness({
+  title: 'M1 渲染引擎',
+  setup(ctx) {
+    const { materials: M, root, testGridToWorld, tileAt } = ctx;
+    const top = (gx, gy) => ({ '-1': 0.17, '0': 0.17, '1': 0.28, '2': 0.56, '3': 0.84 })[tileAt(gx, gy)];
+    const place = (mesh, gx, gy, lift) => { const w = testGridToWorld(gx, gy); mesh.position.set(w.x, top(gx, gy) + lift, w.z); root.add(mesh); return mesh; };
+    // 卡通方塊：一排不同顏色，跨過夜晚遮罩的三圈
+    const box = new THREE.BoxGeometry(0.6, 0.6, 0.6); geos.push(box);
+    const colors = [0xe06a4f, 0xf2b84b, 0x6cba68, 0x4f9ad9, 0x9a6ad9, 0xd96aa8, 0xf6efe2, 0x7a5232];
+    colors.forEach((c, i) => {
+      const m = place(new THREE.Mesh(box, M.toon({ color: c })), i, 7 - i, 0.3);
+      m.castShadow = m.receiveShadow = true; m.rotation.y = i * 0.4;
+      if (i === 2) M.outline(m, { width: 0.02 });       // inverted hull 輪廓線示範
+    });
+    // 一排「隨風擺」的細長方塊
+    const stick = new THREE.BoxGeometry(0.12, 1.0, 0.12); stick.translate(0, 0.5, 0); geos.push(stick);
+    const windMat = M.toon({ color: 0x6cba68, wind: { amp: 0.12, freq: 2.0 } });
+    for (let i = 0; i < 6; i++) { const m = place(new THREE.Mesh(stick, windMat), 6, i, 0); m.castShadow = true; }
+    // 發光球（ignoreDarkness，亮度 > 1 給 bloom）
+    const sph = new THREE.SphereGeometry(0.22, 24, 16); geos.push(sph);
+    place(new THREE.Mesh(sph, M.glow({ color: 0xffd27a, intensity: 3 })), 1, 1, 0.5);
+    place(new THREE.Mesh(sph, M.toon({ color: 0xfff2b0, emissive: 0xffb84a, emissiveIntensity: 2.5, ignoreDarkness: true })), 7, 0, 0.4);
+    // 全像膠囊
+    const cap = new THREE.CapsuleGeometry(0.22, 0.6, 6, 20); geos.push(cap);
+    place(new THREE.Mesh(cap, M.hologram({ color: 0x7fe8ff })), 2, 5, 0.55);
+  },
+});
+</script>
+</body>
+</html>

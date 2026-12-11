@@ -1,0 +1,14 @@
+{
+  "name": "quantum-beach-3d",
+  "private": true,
+  "type": "module",
+  "description": "Quantum-Beach 3D（three.js WebGPU）。網站本身不需要建置；這個檔只給截圖工具用。",
+  "scripts": {
+    "serve": "npx --yes http-server -c-1 -p 8080 .",
+    "shots:m1": "node tools/screenshot.mjs test/engine.html docs/screens/m1/engine-day.png --time day && node tools/screenshot.mjs test/engine.html docs/screens/m1/engine-night.png --time night",
+    "shots:game": "node tools/screenshot.mjs index.html docs/screens/m1/game-day.png --time day --seed 12345 && node tools/screenshot.mjs index.html docs/screens/m1/game-night.png --time night --seed 12345"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}
