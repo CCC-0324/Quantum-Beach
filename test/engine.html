@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>M1 引擎測試台</title>
+<!-- importmap：版本鎖定，所有頁面必須相同（見 docs/ARCHITECTURE.md §importmap） -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createHarness } from '../src/core/harness.js';
+import { setupEngineDemo } from '../src/render/demo.js';
+
+createHarness({
+  title: 'M1 引擎測試台',
+  zoom: 2.0,
+  setup(ctx) {
+    const demo = setupEngineDemo(ctx);
+    ctx.demo = demo;
+  },
+  gui(folder, ctx) {
+    folder.add(ctx.demo.state, 'bob').name('glow 球上下浮動');
+    folder.add(ctx.materials.ramp, 'shadow', 0, 1, 0.01).name('toon 暗部').onChange(() => ctx.materials.setToonRamp());
+    folder.add(ctx.materials.ramp, 'mid', 0, 1, 0.01).name('toon 中間調').onChange(() => ctx.materials.setToonRamp());
+    folder.add(ctx.materials.ramp, 'soft', 0.001, 0.2, 0.001).name('toon 邊緣柔和').onChange(() => ctx.materials.setToonRamp());
+    folder.add(ctx.renderer, 'toneMappingExposure', 0.3, 2.5, 0.01).name('曝光');
+  },
+});
+</script>
+</body>
+</html>
