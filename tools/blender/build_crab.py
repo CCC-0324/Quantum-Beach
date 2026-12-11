@@ -301,7 +301,7 @@ def main():
         ('Cannibal Walk', a_walk(0.25), CN),
     ]
     K.lineup(rig, [mesh, mesh_c], entries, os.path.join(opts['screens'], 'blender_crab_lineup.png'),
-             spacing=(0.46, 0.55), cols=5, label_size=0.032, outline=0.0022, label_dy=0.13,
+             spacing=(0.46, 0.74), cols=5, label_size=0.032, outline=0.0022, label_dy=0.27,
              title='Crab (0.35u) / Cannibal variant: same skeleton, 2nd mesh')
     K.lineup(rig, [mesh, mesh_c], [('', a_pinch(0.4), N), ('', a_pinch(0.4), CN)],
              os.path.join(opts['screens'], 'blender_crab_hero.png'), spacing=(0.42, 0.5), cols=2,

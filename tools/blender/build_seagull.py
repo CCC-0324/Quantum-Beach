@@ -346,7 +346,7 @@ def main():
         ('Carry', a_carry(0.3), {'z': fly_z}),
     ]
     K.lineup(rig, [mesh], entries, os.path.join(opts['screens'], 'blender_seagull_lineup.png'),
-             spacing=(0.95, 1.35), cols=5, label_size=0.075, outline=0.0045, label_dy=0.3,
+             spacing=(0.95, 1.8), cols=5, label_size=0.075, outline=0.0045, label_dy=0.3,
              title='Seagull  (wingspan 1.0u)')
     K.lineup(rig, [mesh], [('', a_perch(0.2), {'yaw': 0}), ('', a_fly_glide(0.25), {'z': 0.25, 'yaw': 0})],
              os.path.join(opts['screens'], 'blender_seagull_hero.png'), spacing=(1.05, 1.0), cols=2,

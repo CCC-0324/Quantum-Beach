@@ -166,7 +166,7 @@ export function createSeagullView(ctxIn) {
 
     if (sg.state === 'dead') {
       if (!dead) {
-        dead = { vy: 0, linger: cfg.deadLinger };
+        dead = { vy: 0, linger: cfg.deadLinger, ground };
         spawnFeathers();
         hideProps();
       }
@@ -205,7 +205,7 @@ export function createSeagullView(ctxIn) {
       mem.prevState = sg.state;
     }
     if (override) {
-      anim.play(override.name, override);
+      anim.play(override.name, { fade: override.fade, timeScale: override.timeScale ?? 1 });
     } else {
       const a = seagullActionFor(sg, mem);
       const restart = a.name === 'TakeOff' && anim.currentName !== 'TakeOff';
@@ -230,14 +230,14 @@ export function createSeagullView(ctxIn) {
 
   function stepDeadFall(dt) {
     // 從當時高度以重力落到地面（Dead_Fall 動作本身處理側躺）
-    const ground = c.groundHeight(0, 0);
+    const ground = dead.ground ?? 0;
     if (pos.y > ground + 1e-3) {
       dead.vy -= 9.0 * dt;
       pos.y = Math.max(ground, pos.y + dead.vy * dt);
     }
     group.position.copy(pos);
     group.rotation.z = damp(group.rotation.z, 0, 6, dt);
-    const k = THREE.MathUtils.clamp(pos.y / cfg.flyHeight, 0, 1);
+    const k = THREE.MathUtils.clamp((pos.y - ground) / cfg.flyHeight, 0, 1);
     setBlob(blob, pos.x, ground, pos.z, THREE.MathUtils.lerp(1, 0.45, k), THREE.MathUtils.lerp(0.34, 0.07, k));
   }
 
