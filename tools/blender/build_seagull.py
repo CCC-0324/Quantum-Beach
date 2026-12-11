@@ -9,12 +9,13 @@ import math
 import os
 import sys
 
+sys.dont_write_bytecode = True   # 不在 repo 裡留下 __pycache__
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import animal_kit as K  # noqa: E402
 from animal_kit import Pose, keys  # noqa: E402,F401
 
 C = dict(
-    white='#f6f7f8', white_shade='#e4e8ec', grey='#a3b0bd', grey_dark='#8795a3', black='#25272c',
+    white='#f2f0ea', white_shade='#e1e2de', grey='#a3b0bd', grey_dark='#8795a3', black='#25272c',
     beak='#f5c331', red='#d93a2b', leg='#ef8a2e', eye='#1d1d1f',
 )
 
@@ -48,7 +49,7 @@ BONE_NAMES = [b[0] for b in BONES]
 # 建模
 # ─────────────────────────────────────────────────────────────
 def build_mesh(arm):
-    mb = K.MeshBuilder(BONE_NAMES)
+    mb = K.MeshBuilder(BONE_NAMES, ('Feather', 'Beak', 'Eye'))   # 材質命名：ARCHITECTURE §9.4
     mb.offset = K.Vector((0, 0, DZ))
 
     def body_col(c, n):
@@ -68,13 +69,14 @@ def build_mesh(arm):
     # 頭、眼、喙、紅點
     mb.ellipsoid((0, -0.137, 0.256), (0.043, 0.05, 0.043), C['white'], 'head', seg=(16, 10))
     for sx in (1, -1):
-        mb.ellipsoid((0.034 * sx, -0.152, 0.268), (0.0085, 0.0085, 0.0085), C['eye'], 'head', seg=(8, 6))
-        mb.ellipsoid((0.0055 * sx, -0.213, 0.2415), (0.0045, 0.006, 0.0045), C['red'], 'head', seg=(6, 5))
-    mb.loft([((0, -0.168, 0.253), 0.013, 0.012),
+        mb.use('Eye').ellipsoid((0.034 * sx, -0.152, 0.268), (0.0085, 0.0085, 0.0085), C['eye'], 'head', seg=(8, 6))
+        mb.use('Beak').ellipsoid((0.0055 * sx, -0.213, 0.2415), (0.0045, 0.006, 0.0045), C['red'], 'head', seg=(6, 5))
+    mb.use('Beak').loft([((0, -0.168, 0.253), 0.013, 0.012),
              ((0, -0.198, 0.249), 0.0095, 0.0095),
              ((0, -0.222, 0.2445), 0.0062, 0.0072),
              ((0, -0.236, 0.2385), 0.0, 0.0)],
             C['beak'], 'head', U=(1, 0, 0), V=(0, 0, 1), n=8)
+    mb.use('Feather')
     # 尾羽（扁平楔形）
     mb.loft([((0, 0.10, 0.171), 0.036, 0.012),
              ((0, 0.165, 0.166), 0.05, 0.008),
@@ -108,10 +110,12 @@ def build_mesh(arm):
         # 腿：羽毛褲、脛、蹼足
         mb.ellipsoid((0.03 * sx, 0.026, 0.128), (0.02, 0.026, 0.03), C['white'], f'thigh.{s}', seg=(10, 6))
         mb.offset = K.Vector()
+        mb.use('Beak')   # 腳與喙同屬角質（橘黃），共用 Beak 材質
         mb.cone((0.03 * sx, 0.03, 0.095 + DZ), (0.03 * sx, 0.022, 0.012), 0.0075, 0.0055, C['leg'], f'shin.{s}', n=6)
         mb.ellipsoid((0.03 * sx, -0.006, 0.0065), (0.019, 0.03, 0.0048), C['leg'], f'foot.{s}', seg=(8, 5))
         mb.offset = K.Vector((0, 0, DZ))
-    return mb.to_object('Seagull_Mesh', arm, K.export_material('M_Seagull'))
+        mb.use('Feather')
+    return mb.to_object('Seagull_Mesh', arm)
 
 
 # ─────────────────────────────────────────────────────────────

@@ -1,33 +1,48 @@
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="zh-TW">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>M7a 骨架動物 測試台</title>
-<style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #9ccfe4; font-family: system-ui, "Noto Sans TC", sans-serif; }
-  canvas { display: block; }
-  #hud {
-    position: fixed; left: 10px; top: 10px; padding: 8px 10px; border-radius: 6px;
-    background: rgba(32, 28, 24, 0.72); color: #f3ead8; font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace;
-    white-space: pre; pointer-events: none; min-width: 320px;
-  }
-  #hud b { color: #ffd27a; font-weight: 600; }
-  #loading { position: fixed; inset: 0; display: grid; place-items: center; color: #2b2420; font-size: 18px; pointer-events: none; }
-</style>
-<!-- three 由 CDN 提供（repo 不收 node_modules）；主程式整合時改用 M0 的 importmap 即可。 -->
+<!-- importmap：版本鎖定，所有頁面必須相同（見 docs/ARCHITECTURE.md §importmap） -->
 <script type="importmap">
 {
   "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.min.js"
   }
 }
 </script>
 </head>
 <body>
-<div id="loading">載入模型中…</div>
-<div id="hud"></div>
-<script type="module" src="./animals-rigged.js"></script>
+<script type="module">
+// M7a 骨架動物測試台：海鷗、螃蟹（含食人蟹）、兔子、鯊魚。
+// 模式與 URL 參數見 src/animals/rigged/bench/bench.js 檔頭；state 契約見 docs/modules/m7a-rigged-animals.md。
+import { createHarness } from '../src/core/harness.js';
+import { setupRiggedBench, buildRiggedBenchGui, makeBenchMap, BENCH_PLAYER } from '../src/animals/rigged/bench/bench.js';
+
+const params = new URLSearchParams(location.search);
+let bench = null;
+
+createHarness({
+  title: 'M7a 骨架動物',
+  zoom: 1.0,
+  map: makeBenchMap(),
+  player: BENCH_PLAYER,
+  async setup(ctx) {
+    bench = await setupRiggedBench(ctx, params);
+    window.bench = bench;
+  },
+  update(dtMs, nowMs) {
+    if (bench) bench.update(dtMs, nowMs);
+  },
+  gui(folder) {
+    buildRiggedBenchGui(folder, bench);
+  },
+});
+</script>
 </body>
 </html>

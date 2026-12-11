@@ -1,76 +1,101 @@
-// M7a 螃蟹 View：讀 v1.1 的 `crabs` 陣列（§17.5）＋足跡 `crabTrails`/`crabFootprintFrame`。
-// 每隻螃蟹：洞口 decal、側行走路、探頭停格、躲回洞、被打死（屍體停留後縮小）、被海鷗抓走（立即消失）、食人蟹變種。
-import * as THREE from 'three';
-import {
-  AnimController, followPos, instantiate, loadGLTF, makeBlobShadow, resolveCtx, setBlob, dampAngle, wrapAngle,
-} from './common.js';
-import { DECAL_CONFIG, FootprintLayer, createBurrowDecal, footprintAlpha } from './crabDecals.js';
+// ═══════════════════════════════════════════════════════════════════════════
+// src/animals/rigged/CrabsView.js — M7a 螃蟹 View
+// ───────────────────────────────────────────────────────────────────────────
+// 讀 v1.1 的 `crabs` 陣列（§17.5）＋足跡 `crabTrails` / `crabFootprintFrame`。
+// 每隻螃蟹：洞口 decal、側行（Walk_Side 依速度與方向調 timeScale）、探頭停格（peeking）、
+// 鑽回洞（Burrow_In）、被打死（Dead → 停留後縮小）、被海鷗叼走（立即消失）、食人蟹變種。
+// 食人蟹＝同一骨架上的第二個 mesh（Crab_Cannibal_Mesh）＋整體放大，理由見 docs/modules/m7a-rigged-animals.md。
+// ═══════════════════════════════════════════════════════════════════════════
+import { Group, Vector3, MathUtils } from 'three';
+import { AnimController, dampAngle, followPos, groundAt, loadAnimal, makeRandom, wrapAngle } from './common.js';
+import { BurrowLayer, DECAL_CONFIG, FootprintLayer, footprintAlpha } from './crabDecals.js';
+
+export const CRAB_MODEL = 'assets/models/crab.glb';
+export const CRAB_OUTLINES = { Shell: '#5a1c0e' };
 
 export const CRAB_CONFIG = {
-  file: 'crab.glb',
-  outline: 0.0025,
-  cannibalScale: 1.6,       // 食人蟹：同一骨架、第二個 mesh，再整體放大
+  cannibalScale: 1.6,       // 食人蟹：第二個 mesh＋整體放大
   peekHold: 0.32,           // Burrow_Out 播到此進度停住（只露眼睛）＝ v1.1 peeking
-  deadLinger: 2.2,          // 被打死後屍體停留秒數（之後 0.35 秒縮小消失）
+  deadLingerMs: 2200,       // 被打死後屍體停留（之後 350ms 縮小消失）
   walkRef: 0.84,            // v1.1 CRAB_SPEED_NORMAL 0.014 格/幀 × 60 ≈ 0.84 u/s → Walk_Side timeScale 1
-  pinchEvery: [3.5, 7.0],   // 原地停留時偶爾揮螯的間隔（秒）
-  selfTrailStep: 0.18,      // 未提供 crabTrails 時，自行記錄足跡的間距（格）
-  selfTrailLife: 30,        // 秒
+  pinchEveryMs: [3500, 7000], // 原地停留時偶爾揮螯
+  selfTrailStep: 0.18,      // 沒有 crabTrails 時自行記錄足跡的間距（格）＝ v1.1
+  selfTrailLifeMs: 30000,
+  prewarm: 6,               // 預先載入的模型份數（超過時自動補）
 };
 const ONE_SHOTS = ['Burrow_In', 'Burrow_Out', 'Dead'];
 
 export function isCannibal(cs) { return !!(cs && (cs.cannibal || cs.variant === 'cannibal')); }
 
-export function createCrabsView(ctxIn) {
-  const c = resolveCtx(ctxIn);
+/**
+ * @param {any} ctx ViewContext
+ */
+export function createCrabsView(ctx) {
   const cfg = CRAB_CONFIG;
-  const group = new THREE.Group();
-  group.name = 'M7a_Crabs';
-  c.scene.add(group);
-  const footprints = new FootprintLayer();
-  group.add(footprints.mesh);
+  const rand = makeRandom(5);
+  const randIn = ([a, b]) => a + rand() * (b - a);
+  const object3d = new Group();
+  object3d.name = 'M7a_Crabs';
+  const burrows = new BurrowLayer(ctx);
+  object3d.add(burrows.mesh);
+  const footprints = new FootprintLayer(ctx).addTo(object3d);
 
-  let gltf = null;
-  let list = null;              // 上一次的 crabs 陣列（換圖時陣列物件會換掉 → 重建）
+  // 模型池：先載入幾份備用，換圖重建時同步取用、舊實例的模型放回池中（不閃爍、可在同一幀內完成）
+  const pool = [];              // { scene, animations }
+  let refilling = null;
+  let animations = null;
+  let builtFor = null;          // 目前實例對應的 crabs 陣列（換圖時陣列物件會換掉 → 重建）
   let insts = [];
-  const selfTrails = new Map(); // 未提供 crabTrails 時的自產足跡
-  let clock = 0;
+  const selfTrails = new Map();
+  let clockMs = 0;
   let override = null;
 
-  const ready = loadGLTF(c, cfg.file).then((g) => { gltf = g; });
+  function refill(n) {
+    if (!refilling) {
+      refilling = (async () => {
+        while (pool.length < n) pool.push(await loadAnimal(ctx, CRAB_MODEL, CRAB_OUTLINES));
+        refilling = null;
+      })();
+    }
+    return refilling;
+  }
+  const ready = refill(cfg.prewarm).then(() => { animations = pool[0].animations; });
 
-  function makeInstance(cs) {
-    const model = instantiate(c, gltf, { outlineWidth: cfg.outline });
-    const meshN = model.getObjectByName('Crab_Mesh');
-    const meshC = model.getObjectByName('Crab_Cannibal_Mesh');
-    const root = new THREE.Group();
+  function makeInstance(cs, inst0) {
+    const model = inst0.scene;
+    const root = new Group();
+    root.name = 'Crab';
     root.add(model);
-    group.add(root);
-    const burrow = createBurrowDecal();
-    group.add(burrow);
-    const blob = makeBlobShadow(0.14, 0);
-    group.add(blob);
-    const inst = {
-      cs, root, model, meshN, meshC, burrow, blob,
-      anim: new AnimController(model, gltf.animations, { oneShots: ONE_SHOTS }),
-      pos: new THREE.Vector3(), lastPos: new THREE.Vector3(), yaw: Math.random() * Math.PI * 2,
-      vis: 'hidden', prevState: null, deadT: 0, idleT: 0, nextPinch: rand(cfg.pinchEvery), pinchT: 0, walkDir: 1,
-      speed: 0, init: false, lastTrail: null,
-    };
     root.visible = false;
-    return inst;
+    object3d.add(root);
+    return {
+      cs, root, model,
+      meshN: model.getObjectByName('Crab_Mesh'),
+      meshC: model.getObjectByName('Crab_Cannibal_Mesh'),
+      anim: new AnimController(model, inst0.animations, { oneShots: ONE_SHOTS }),
+      pos: new Vector3(), lastPos: new Vector3(), yaw: rand() * Math.PI * 2,
+      vis: 'hidden', prevState: null, deadMs: 0, idleMs: 0, nextPinchMs: randIn(cfg.pinchEveryMs), pinchMs: 0,
+      walkDir: 1, speed: 0, init: false, lastTrail: null, burrowRot: rand() * Math.PI * 2,
+    };
   }
 
-  function removeInstance(inst) {
-    group.remove(inst.root, inst.burrow, inst.blob);
+  function releaseInstance(inst) {
     inst.anim.dispose();
+    inst.model.removeFromParent();
+    inst.root.removeFromParent();
+    pool.push({ scene: inst.model, animations });
   }
 
+  /** 依 crabs 重建實例；池不夠時先補池、回傳 false（下一幀再試） */
   function rebuild(crabs) {
-    for (const i of insts) removeInstance(i);
-    insts = (crabs || []).map(makeInstance);
-    list = crabs;
+    for (const i of insts) releaseInstance(i);
+    insts = [];
     selfTrails.clear();
+    const n = crabs ? crabs.length : 0;
+    if (pool.length < n) { refill(n); builtFor = undefined; return false; }
+    for (let i = 0; i < n; i++) insts.push(makeInstance(crabs[i], pool.pop()));
+    builtFor = crabs;
+    return true;
   }
 
   function setVariant(inst, cannibal) {
@@ -79,29 +104,26 @@ export function createCrabsView(ctxIn) {
     inst.model.scale.setScalar(cannibal ? cfg.cannibalScale : 1);
   }
 
-  const _t = new THREE.Vector3();
-  const _b = new THREE.Vector3();
+  const _t = new Vector3();
+  const _b = new Vector3();
 
-  function updateOne(inst, cs, idx, dt) {
+  function updateOne(inst, cs, idx, dtMs) {
+    const dt = dtMs / 1000;
     const st = cs.state;
-    c.gridToWorld(cs.gx, cs.gy, _t);
-    _t.y = c.groundHeight(cs.gx, cs.gy);
-    c.gridToWorld(cs.bx, cs.by, _b);
-    _b.y = c.groundHeight(cs.bx, cs.by);
-    inst.burrow.position.set(_b.x, _b.y + 0.003, _b.z);
+    groundAt(ctx.world, cs.gx, cs.gy, _t);
+    groundAt(ctx.world, cs.bx, cs.by, _b);
     setVariant(inst, isCannibal(cs));
     if (!inst.init) { inst.pos.copy(st === 'hidden' ? _b : _t); inst.lastPos.copy(inst.pos); inst.init = true; }
 
-    // ── 狀態轉換 → 視覺狀態 ──
+    // ── 狀態轉換 → 視覺狀態（hidden / emerging / out / burrowing / dead） ──
     if (inst.prevState !== st) {
       const prev = inst.prevState;
       if (st === 'hidden') {
-        if (prev === null) inst.vis = 'hidden';
-        else if (cs._captured) inst.vis = 'hidden';                         // 被海鷗叼走：立即消失
-        else if (cs.captureCooldown > 0) {                                  // killCrab：原地死亡
-          inst.vis = 'dead'; inst.deadT = 0;
+        if (prev === null || cs._captured) inst.vis = 'hidden';           // 初始或被海鷗叼走：立即消失
+        else if (cs.captureCooldown > 0) {                                // killCrab：原地死亡
+          inst.vis = 'dead'; inst.deadMs = 0;
           inst.anim.play('Dead', { fade: 0.08, restart: true });
-        } else {                                                            // 逃回洞口 → 鑽進去
+        } else {                                                          // 逃回洞口 → 鑽進去
           inst.vis = 'burrowing';
           inst.anim.play('Burrow_In', { fade: 0.12, timeScale: 1.7, restart: true });
         }
@@ -110,7 +132,7 @@ export function createCrabsView(ctxIn) {
         inst.pos.copy(_b);
         inst.anim.play('Burrow_Out', { fade: 0, restart: true });
       } else if (st === 'lookout' && inst.vis === 'emerging') {
-        if (inst.anim.current) inst.anim.current.paused = false;            // 從探頭繼續爬出
+        if (inst.anim.current) inst.anim.current.paused = false;          // 從探頭繼續爬出
       } else if (inst.vis !== 'emerging') {
         inst.vis = 'out';
       }
@@ -135,12 +157,12 @@ export function createCrabsView(ctxIn) {
     inst.root.position.copy(inst.pos);
     inst.root.rotation.y = inst.yaw;
 
-    // ── 足跡（未提供 crabTrails 時自行記錄；規則同 v1.1：wander 中每 0.18 格一點） ──
+    // ── 足跡（沒有 crabTrails 時自行記錄；規則同 v1.1：wander 中每 0.18 格一點） ──
     if (st === 'wander' && inst.vis === 'out') {
       const lt = inst.lastTrail;
       if (!lt || Math.abs(cs.gx - lt.gx) + Math.abs(cs.gy - lt.gy) > cfg.selfTrailStep) {
         const arr = selfTrails.get(idx) || [];
-        arr.push({ gx: cs.gx, gy: cs.gy, t: clock });
+        arr.push({ gx: cs.gx, gy: cs.gy, t: clockMs });
         selfTrails.set(idx, arr);
         inst.lastTrail = { gx: cs.gx, gy: cs.gy };
       }
@@ -150,47 +172,51 @@ export function createCrabsView(ctxIn) {
     const a = inst.anim;
     if (override) {
       inst.vis = 'out';
-      a.play(override.name, { fade: override.fade, timeScale: override.timeScale ?? 1 });
+      if (override.scrub !== undefined) a.scrub(override.name, override.scrub, { fade: 0 });
+      else a.play(override.name, { fade: override.fade, timeScale: override.timeScale ?? 1 });
     } else if (inst.vis === 'emerging') {
       if (st === 'peeking' && a.current && a.progress() >= cfg.peekHold) a.current.paused = true;
       if (a.finished()) inst.vis = 'out';
     } else if (inst.vis === 'burrowing') {
       if (a.finished()) inst.vis = 'hidden';
     } else if (inst.vis === 'dead') {
-      inst.deadT += dt;
-      if (inst.deadT > cfg.deadLinger + 0.35) inst.vis = 'hidden';
+      inst.deadMs += dtMs;
+      if (inst.deadMs > cfg.deadLingerMs + 350) inst.vis = 'hidden';
     } else if (inst.vis === 'out') {
       if (st === 'flee') {
         a.play('Flee', { fade: 0.12, timeScale: 1.3 * inst.walkDir });
       } else if (inst.speed > 0.08) {
-        inst.idleT = 0;
-        a.play('Walk_Side', { fade: 0.15, timeScale: THREE.MathUtils.clamp(inst.speed / cfg.walkRef, 0.6, 2.5) * inst.walkDir });
+        inst.idleMs = 0;
+        a.play('Walk_Side', { fade: 0.15, timeScale: MathUtils.clamp(inst.speed / cfg.walkRef, 0.6, 2.5) * inst.walkDir });
       } else {
-        inst.idleT += dt;
-        if (inst.pinchT > 0) {
-          inst.pinchT -= dt;
+        inst.idleMs += dtMs;
+        if (inst.pinchMs > 0) {
+          inst.pinchMs -= dtMs;
           a.play('Pinch', { fade: 0.2 });
-        } else if (inst.idleT > inst.nextPinch) {
-          inst.idleT = 0;
-          inst.nextPinch = rand(cfg.pinchEvery);
-          inst.pinchT = 1.0;
+        } else if (inst.idleMs > inst.nextPinchMs) {
+          inst.idleMs = 0;
+          inst.nextPinchMs = randIn(cfg.pinchEveryMs);
+          inst.pinchMs = 1000;
           a.play('Pinch', { fade: 0.2, restart: true });
         } else {
           a.play('Idle', { fade: 0.25 });
         }
       }
     }
-    a.update(dt);
+    a.update(dtMs);
 
-    // ── 顯示／陰影 ──
-    const visible = inst.vis !== 'hidden';
-    inst.root.visible = visible;
+    // ── 顯示 ──
+    inst.root.visible = inst.vis !== 'hidden';
     let s = 1;
-    if (inst.vis === 'dead' && inst.deadT > cfg.deadLinger) s = Math.max(0.001, 1 - (inst.deadT - cfg.deadLinger) / 0.35);
+    if (inst.vis === 'dead' && inst.deadMs > cfg.deadLingerMs) s = Math.max(0.001, 1 - (inst.deadMs - cfg.deadLingerMs) / 350);
     inst.root.scale.setScalar(s);
-    const under = inst.vis === 'emerging' || inst.vis === 'burrowing';
-    const k = isCannibal(cs) ? cfg.cannibalScale : 1;
-    setBlob(inst.blob, inst.pos.x, inst.pos.y, inst.pos.z, k * s, visible && !under ? 0.28 : 0);
+  }
+
+  const _p0 = new Vector3(), _p1 = new Vector3();
+  function trailPoint(gx0, gy0, gx1, gy1, alpha) {
+    groundAt(ctx.world, gx0, gy0, _p0);
+    ctx.world.gridToWorld(gx1, gy1, _p1);
+    return { x: _p0.x, y: _p0.y, z: _p0.z, dx: _p1.x - _p0.x, dz: _p1.z - _p0.z, alpha };
   }
 
   function collectFootprints(trails, frame) {
@@ -200,59 +226,71 @@ export function createCrabsView(ctxIn) {
         const arr = trails[key];
         for (let i = 1; i < arr.length; i++) {
           const p0 = arr[i - 1], p1 = arr[i];
-          if (p0.gx === undefined || p1.gx === undefined) continue;   // v1.1 點同時帶螢幕 x/y 與格座標 gx/gy；只用格座標
+          if (p0.gx === undefined || p1.gx === undefined) continue;   // v1.1 點同時帶螢幕 x/y 與 gx/gy；只用格座標
           const al = footprintAlpha(frame - p0.born);
-          if (al <= 0) continue;
-          pts.push(trailPoint(p0.gx, p0.gy, p1.gx, p1.gy, al));
+          if (al > 0) pts.push(trailPoint(p0.gx, p0.gy, p1.gx, p1.gy, al));
         }
       }
     } else {
       for (const [, arr] of selfTrails) {
-        while (arr.length && clock - arr[0].t > cfg.selfTrailLife) arr.shift();
+        while (arr.length && clockMs - arr[0].t > cfg.selfTrailLifeMs) arr.shift();
         for (let i = 1; i < arr.length; i++) {
-          const age = (clock - arr[i - 1].t) * 60;
+          const ageFrames = ((clockMs - arr[i - 1].t) / 1000) * 60;
           pts.push(trailPoint(arr[i - 1].gx, arr[i - 1].gy, arr[i].gx, arr[i].gy,
-            footprintAlpha(age, cfg.selfTrailLife * 60)));
+            footprintAlpha(ageFrames, (cfg.selfTrailLifeMs / 1000) * 60)));
         }
       }
     }
     footprints.set(pts);
   }
 
-  const _p0 = new THREE.Vector3(), _p1 = new THREE.Vector3();
-  function trailPoint(gx0, gy0, gx1, gy1, alpha) {
-    c.gridToWorld(gx0, gy0, _p0);
-    c.gridToWorld(gx1, gy1, _p1);
-    return { x: _p0.x, y: c.groundHeight(gx0, gy0), z: _p0.z, dx: _p1.x - _p0.x, dz: _p1.z - _p0.z, alpha };
-  }
-
   /**
-   * crabs：v1.1 crabs 陣列；opts.trails = crabTrails、opts.footprintFrame = crabFootprintFrame（可省略 → 自產足跡）。
+   * state = { crabs, crabTrails?, crabFootprintFrame? }（v1.1 同名欄位；crabs 為 null/空 → 無螃蟹）。
+   * 沒有 crabTrails 時 View 依 v1.1 規則自行記錄足跡。
    */
-  function update(crabs, dt, now, opts = {}) {
-    if (!gltf) return;
-    clock += dt;
-    if (crabs !== list || (crabs && crabs.length !== insts.length)) rebuild(crabs);
-    if (!crabs) { footprints.set([]); return; }
-    for (let i = 0; i < crabs.length; i++) updateOne(insts[i], crabs[i], i, dt);
-    collectFootprints(opts.trails, opts.footprintFrame ?? 0);
+  function sync(state, dtMs) {
+    if (!animations) return;
+    const crabs = state?.crabs ?? null;
+    clockMs += dtMs;
+    if (crabs !== builtFor || (crabs && crabs.length !== insts.length)) {
+      if (!rebuild(crabs)) return;
+    }
+    if (!crabs) { footprints.set([]); burrows.set([]); return; }
+    const holes = [];
+    for (let i = 0; i < crabs.length; i++) {
+      updateOne(insts[i], crabs[i], i, Math.min(dtMs, 100));
+      const cs = crabs[i];
+      groundAt(ctx.world, cs.bx, cs.by, _b);
+      holes.push({ x: _b.x, y: _b.y, z: _b.z, rot: insts[i].burrowRot, scale: isCannibal(cs) ? 1.25 : 1 });
+    }
+    burrows.set(holes);
+    collectFootprints(state.crabTrails, state.crabFootprintFrame ?? 0);
   }
 
   return {
-    kind: 'crabs',
-    object3d: group,
+    object3d,
+    sync,
     ready,
-    update,
+    /** 測試台：所有螃蟹強制播放某動作（null 取消） */
     playAction(name, opts = {}) {
-      override = name ? { name, fade: 0.2, restart: true, ...opts } : null;
-      if (name) for (const i of insts) { i.vis = 'out'; i.anim.play(name, override); }
+      override = name ? { name, fade: 0.2, ...opts } : null;
+      if (name) for (const i of insts) { i.vis = 'out'; i.root.visible = true; i.anim.play(name, { ...override, restart: true }); }
     },
-    get actions() { return gltf ? gltf.animations.map((a) => a.name) : []; },
+    scrubAction(name, t01) { override = name ? { name, scrub: t01 } : null; },
+    get actions() { return animations ? animations.map((a) => a.name) : []; },
     get currentAction() { return insts[0] ? insts[0].anim.currentName : null; },
-    instances: () => insts,
-    dispose() { for (const i of insts) removeInstance(i); c.scene.remove(group); },
+    /** 測試／除錯：每隻螃蟹的視覺狀態 */
+    instances: () => insts.map((i) => ({ vis: i.vis, action: i.anim.currentName, cannibal: i.meshC?.visible ?? false })),
+    get footprintCount() { return footprints.count; },
+    dispose() {
+      for (const i of insts) i.anim.dispose();
+      insts = [];
+      pool.length = 0;
+      burrows.dispose();
+      footprints.dispose();
+      object3d.removeFromParent();
+    },
   };
 }
 
-function rand([a, b]) { return a + Math.random() * (b - a); }
 export { DECAL_CONFIG };

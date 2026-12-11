@@ -1,26 +1,47 @@
-// 測試台用的 v1.1 動物邏輯移植（精簡版，僅供 test/animals-rigged.html 驅動 M7a View）。
-// 產生的 state 物件欄位與 v1.1 完全相同（seagull / crabs / crabTrails / crabFootprintFrame / restRabbit / shark），
-// 用來驗證 View 只依賴 v1.1 契約。數值常數取自 v1.1 index.html 同名常數。以 60Hz 固定步進（v1.1 為每幀邏輯）。
+// M7a 測試台用的 v1.1 動物邏輯移植（精簡版，只用來驅動 test/animals-rigged.html 的 View）。
+// 產生的 state 物件欄位與 v1.1 相同（seagull / crabs / crabTrails / crabFootprintFrame / restRabbit / shark），
+// 用來驗證 View 只依賴 v1.1 契約。數值常數取自 reference/Quantum-Beach_v1.1.html 同名常數；以 60Hz 固定步進
+// （v1.1 為每幀邏輯）。正式遊戲邏輯不屬於 M7a，請勿在遊戲中引用本檔。
+import { COLS, ROWS, TERRAIN } from '../../../core/units.js';
 
-export const COLS = 26, ROWS = 18;
-// 地形：gx<=5 深海(-1)、6–7 淺海(0)、8–16 沙(1)、17+ 草(2)
-export function tileAt(gx, gy) {
-  if (gx < 0 || gy < 0 || gx >= COLS || gy >= ROWS) return -2;
-  if (gx <= 5) return -1;
-  if (gx <= 7) return 0;
-  if (gx <= 16) return 1;
-  return 2;
+/**
+ * 測試台地圖（20×18，依 gx 分帶，與 v1.1 海灘同樣由海到陸）：
+ *   gx 0–4 深海、5–6 淺海、7–13 沙、14–19 草（右上角幾格石頭）。
+ */
+export const BENCH_BANDS = Object.freeze({ deepMax: 4, shallowMax: 6, sandMax: 13 });
+export function makeBenchMap() {
+  const map = [];
+  for (let gy = 0; gy < ROWS; gy++) {
+    const row = [];
+    for (let gx = 0; gx < COLS; gx++) {
+      let t;
+      if (gx <= BENCH_BANDS.deepMax) t = TERRAIN.DEEP;
+      else if (gx <= BENCH_BANDS.shallowMax) t = TERRAIN.SHALLOW;
+      else if (gx <= BENCH_BANDS.sandMax) t = TERRAIN.SAND;
+      else t = (gx >= 18 && gy <= 2) ? TERRAIN.STONE : TERRAIN.GRASS;
+      row.push(t);
+    }
+    map.push(row);
+  }
+  return map;
 }
-export const HEIGHT = { '-1': 0, 0: 0, 1: 0.06, 2: 0.2 };
-export function groundHeight(gx, gy) {
-  const t = tileAt(Math.round(gx), Math.round(gy));
-  return t === -2 ? 0.06 : HEIGHT[t];
+
+/** 可重現的亂數（截圖用）；seedSim(n) 之後所有亂數由 mulberry32 產生。 */
+let random = Math.random;
+export function seedSim(seed) {
+  let a = seed >>> 0;
+  random = () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 const lerp = (a, b, t) => a + (b - a) * t;
 const smoothstep = (t) => t * t * (3 - 2 * t);
 const wrap = (a) => { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
-const rnd = (a, b) => a + Math.random() * (b - a);
+const rnd = (a, b) => a + random() * (b - a);
 
 // v1.1 常數
 const CRAB_WANDER_RANGE = 5, CRAB_FLEE_DIST = 5, CRAB_SPEED_NORMAL = 0.014, CRAB_SPEED_FLEE = 0.22;
@@ -29,10 +50,12 @@ const REST_RABBIT_RANGE = 3;
 const SHARK_NORMAL_SPEED = 0.012, SHARK_CHARGE_SPEED = 0.12, SHARK_DETECT_RANGE = 10, SHARK_SINK_MS = 900;
 
 export class AnimalSim {
-  constructor() {
-    this.now = 1000;           // ms（對應 v1.1 performance.now）
+  /** @param {{ tileAt: (gx:number, gy:number) => number, nowMs?: number }} opts */
+  constructor({ tileAt, nowMs = 1000 } = {}) {
+    this.tileAt = tileAt;
+    this.now = nowMs;          // ms（與 View 收到的 nowMs 同一時鐘；v1.1 為 performance.now）
     this.frame = 0;
-    this.player = { gx: 16, gy: 12, tx: 16, ty: 12 };
+    this.player = { gx: 12, gy: 9, tx: 12, ty: 9 };
     this.playerResting = false;
     this.restStartTime = 0;
     this.swimmer = null;       // 下水的玩家替身 { gx, gy }
@@ -42,7 +65,7 @@ export class AnimalSim {
     this.crabFootprintFrame = 0;
     this.restRabbit = null;
     this.shark = null;
-    this.grassClusters = [[22, 4], [23, 14], [20, 9]];
+    this.grassClusters = [[16, 4], [17, 14], [15, 9]];
     this.fishes = [];
     this.events = [];
     this.spawnCrabs();
@@ -69,36 +92,36 @@ export class AnimalSim {
 
   // ═══════════ 海鷗（§14 updateSeagull，不含築巢） ═══════════
   spawnSeagull({ fishing = false } = {}) {
-    const target = fishing ? { gx: rnd(1, 5) | 0, gy: rnd(3, 14) | 0 } : { gx: rnd(9, 15) | 0, gy: rnd(3, 9) | 0 };
+    const target = fishing ? { gx: rnd(1, 4) | 0, gy: rnd(3, 14) | 0 } : { gx: rnd(8, 12) | 0, gy: rnd(3, 9) | 0 };
     const circleCenterGx = target.gx + 0.5, circleCenterGy = target.gy + 0.5;
-    const circleRadius = 2.0 + Math.random() * 2.5;
-    const side = Math.floor(Math.random() * 4);
+    const circleRadius = 2.0 + random() * 2.5;
+    const side = Math.floor(random() * 4);
     let startGx, startGy;
-    if (side === 0) { startGx = Math.random() * COLS; startGy = -3; }
-    else if (side === 1) { startGx = Math.random() * COLS; startGy = ROWS + 3; }
-    else if (side === 2) { startGx = -3; startGy = Math.random() * ROWS; }
-    else { startGx = COLS + 3; startGy = Math.random() * ROWS; }
+    if (side === 0) { startGx = random() * COLS; startGy = -3; }
+    else if (side === 1) { startGx = random() * COLS; startGy = ROWS + 3; }
+    else if (side === 2) { startGx = -3; startGy = random() * ROWS; }
+    else { startGx = COLS + 3; startGy = random() * ROWS; }
     const entryAngle = Math.atan2((circleCenterGy - startGy) / 0.55, circleCenterGx - startGx);
     const entryGx = circleCenterGx + Math.cos(entryAngle) * circleRadius;
     const entryGy = circleCenterGy + Math.sin(entryAngle) * circleRadius * 0.55;
     this.seagull = {
       gx: startGx, gy: startGy, altitude: 1.0, state: 'flying_in',
       landGx: target.gx + 0.5, landGy: target.gy + 0.5, born: this.now,
-      wingPhase: Math.random() * Math.PI * 2, flightAngle: Math.atan2(entryGy - startGy, entryGx - startGx),
+      wingPhase: random() * Math.PI * 2, flightAngle: Math.atan2(entryGy - startGy, entryGx - startGx),
       feathers: [], entryGx, entryGy, entryAngle, circleAngle: 0, circleRadius, circleCenterGx, circleCenterGy,
-      circleTime: 4000 + Math.random() * 4000, circleStart: 0, landProgress: 0, scaredSpeed: false,
+      circleTime: 4000 + random() * 4000, circleStart: 0, landProgress: 0, scaredSpeed: false,
       landFacingRight: true, isFishing: fishing, targetFish: null, carryingFish: null,
-      fishCircleMin: 1800 + Math.random() * 1400,
+      fishCircleMin: 1800 + random() * 1400,
     };
     if (fishing) this.fishes = [{ gx: target.gx + rnd(-1.5, 1.5), gy: target.gy + rnd(-1.5, 1.5), hue: rnd(170, 220) | 0 }];
   }
 
   startTakingOff(sg, scared) {
-    const side = Math.floor(Math.random() * 4);
-    if (side === 0) { sg.exitGx = Math.random() * COLS; sg.exitGy = -8; }
-    else if (side === 1) { sg.exitGx = Math.random() * COLS; sg.exitGy = ROWS + 8; }
-    else if (side === 2) { sg.exitGx = -8; sg.exitGy = Math.random() * ROWS; }
-    else { sg.exitGx = COLS + 8; sg.exitGy = Math.random() * ROWS; }
+    const side = Math.floor(random() * 4);
+    if (side === 0) { sg.exitGx = random() * COLS; sg.exitGy = -8; }
+    else if (side === 1) { sg.exitGx = random() * COLS; sg.exitGy = ROWS + 8; }
+    else if (side === 2) { sg.exitGx = -8; sg.exitGy = random() * ROWS; }
+    else { sg.exitGx = COLS + 8; sg.exitGy = random() * ROWS; }
     sg.flightAngle = Math.atan2(sg.exitGy - sg.gy, sg.exitGx - sg.gx);
     sg.state = 'taking_off';
     sg.scaredSpeed = !!scared;
@@ -250,24 +273,24 @@ export class AnimalSim {
     this.crabs = [];
     this.crabTrails = {};
     const used = new Set();
-    const spots = [[9, 5], [12, 8], [10, 11], [13, 4], [9, 9]];
+    const spots = [[9, 5], [11, 8], [9, 11], [12, 4], [8, 8]];
     for (const [gx, gy] of spots) {
       if (this.crabs.length >= n) break;
       if (used.has(gx + ',' + gy)) continue;
       used.add(gx + ',' + gy);
       this.crabs.push({
         bx: gx, by: gy, gx, gy, tx: gx, ty: gy, state: 'hidden',
-        hideTimer: 60 + Math.floor(Math.random() * 120), wanderTimer: 0,
-        dir: Math.random() < 0.5 ? 0 : 1, frame: 0, legPhase: Math.random() * Math.PI * 2, peekTimer: 0, lookoutTimer: 0,
+        hideTimer: 60 + Math.floor(random() * 120), wanderTimer: 0,
+        dir: random() < 0.5 ? 0 : 1, frame: 0, legPhase: random() * Math.PI * 2, peekTimer: 0, lookoutTimer: 0,
       });
     }
   }
 
   crabDrunkStep(c) {
-    const dirs = [{ dx: 1, dy: 0 }, { dx: -1, dy: 0 }, { dx: 0, dy: 1 }, { dx: 0, dy: -1 }].sort(() => Math.random() - 0.5);
+    const dirs = [{ dx: 1, dy: 0 }, { dx: -1, dy: 0 }, { dx: 0, dy: 1 }, { dx: 0, dy: -1 }].sort(() => random() - 0.5);
     for (const d of dirs) {
       const nx = Math.round(c.tx) + d.dx, ny = Math.round(c.ty) + d.dy;
-      if (tileAt(nx, ny) !== 1) continue;
+      if (this.tileAt(nx, ny) !== 1) continue;
       if (Math.abs(nx - c.bx) > CRAB_WANDER_RANGE || Math.abs(ny - c.by) > CRAB_WANDER_RANGE) continue;
       return { tx: nx, ty: ny };
     }
@@ -333,7 +356,7 @@ export class AnimalSim {
       } else if (c.state === 'wander') {
         if (dist <= CRAB_FLEE_DIST) { c.state = 'flee'; c.tx = c.bx; c.ty = c.by; }
         else if (c.wanderTimer > 0) c.wanderTimer--;
-        else if (atTarget) { const w = this.crabDrunkStep(c); c.tx = w.tx; c.ty = w.ty; c.wanderTimer = 10 + Math.floor(Math.random() * 20); }
+        else if (atTarget) { const w = this.crabDrunkStep(c); c.tx = w.tx; c.ty = w.ty; c.wanderTimer = 10 + Math.floor(random() * 20); }
       } else if (c.state === 'flee') {
         c.tx = c.bx; c.ty = c.by;
         if (atTarget) { c.state = 'hidden'; c.hideTimer = 420; c.gx = c.bx; c.gy = c.by; }
@@ -342,7 +365,7 @@ export class AnimalSim {
   }
 
   // ═══════════ 休息陪伴白兔（§17.6 updateRestRabbit，不含草海桐） ═══════════
-  restWalkable(gx, gy) { return tileAt(gx, gy) === 2; }
+  restWalkable(gx, gy) { return this.tileAt(gx, gy) === 2; }
 
   setResting(on) {
     if (on && !this.playerResting) this.restStartTime = this.now;
@@ -370,9 +393,9 @@ export class AnimalSim {
         for (let x = p.tx - REST_RABBIT_RANGE; x <= p.tx + REST_RABBIT_RANGE; x++)
           if (this.restWalkable(x, y)) cands.push([x, y]);
       if (cands.length) {
-        const t = cands[Math.floor(Math.random() * cands.length)];
+        const t = cands[Math.floor(random() * cands.length)];
         this.restRabbit = { gx: t[0], gy: t[1], sx: t[0], sy: t[1], tx: t[0], ty: t[1], hopState: 'idle', hopT: 0,
-          timer: 20 + Math.random() * 40, facingRight: true, frame: 0, mode: 'roam', vanishT: 0 };
+          timer: 20 + random() * 40, facingRight: true, frame: 0, mode: 'roam', vanishT: 0 };
       }
     }
     const r = this.restRabbit;
@@ -391,8 +414,8 @@ export class AnimalSim {
         const cx = Math.round(r.gx), cy = Math.round(r.gy);
         const opts = [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([dx, dy]) => [cx + dx, cy + dy]).filter(([x, y]) =>
           this.restWalkable(x, y) && !(x === p.tx && y === p.ty) && Math.max(Math.abs(x - p.tx), Math.abs(y - p.ty)) <= REST_RABBIT_RANGE + 2);
-        if (!opts.length) { r.timer = 40 + Math.random() * 50; return; }
-        const [nx, ny] = opts[Math.floor(Math.random() * opts.length)];
+        if (!opts.length) { r.timer = 40 + random() * 50; return; }
+        const [nx, ny] = opts[Math.floor(random() * opts.length)];
         r.sx = r.gx = cx; r.sy = r.gy = cy; r.tx = nx; r.ty = ny;
         const ddx = nx - cx, ddy = ny - cy;
         if (ddx - ddy !== 0) r.facingRight = (ddx - ddy) > 0;
@@ -404,16 +427,17 @@ export class AnimalSim {
         r.hopT = 1; r.gx = r.sx = r.tx; r.gy = r.sy = r.ty;
         r.hopState = 'idle';
         // 測試台：偶爾停久一點，好觀察 Sit / Lie
-        r.timer = Math.random() < 0.3 ? 200 + Math.random() * 200 : 25 + Math.random() * 60;
+        r.timer = this.rabbitPauseMs ? this.rabbitPauseMs / (1000 / 60)
+          : random() < 0.3 ? 200 + random() * 200 : 25 + random() * 60;
       } else { r.gx = lerp(r.sx, r.tx, r.hopT); r.gy = lerp(r.sy, r.ty, r.hopT); }
     }
   }
 
   // ═══════════ 鯊魚（patrol / charge / sink） ═══════════
   isSharkSafe(gx, gy) {
-    const t = tileAt(gx, gy);
+    const t = this.tileAt(gx, gy);
     if (t !== 0 && t !== -1) return false;
-    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) if (tileAt(gx + dx, gy + dy) === 1) return false;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) if (this.tileAt(gx + dx, gy + dy) === 1) return false;
     return gx >= 0 && gy >= 1 && gy < ROWS - 1;
   }
 
@@ -424,7 +448,7 @@ export class AnimalSim {
       born: this.now, lastTrail: this.now, phase: 'patrol', sinkStart: 0, sinkGx: 0, sinkGy: 0, chargeTargetGx: 0, chargeTargetGy: 0 };
   }
 
-  playerIntoSea() { this.swimmer = { gx: 6.2, gy: this.shark ? Math.min(ROWS - 2, Math.max(1, this.shark.gy + rnd(-3, 3))) : 8 }; }
+  playerIntoSea() { this.swimmer = { gx: 5.2, gy: this.shark ? Math.min(ROWS - 2, Math.max(1, this.shark.gy + rnd(-3, 3))) : 8 }; }
 
   scareShark() { this.sharkScareUntil = this.now + 1500; }
 
@@ -459,7 +483,7 @@ export class AnimalSim {
     if (this.swimmer && Math.hypot(this.swimmer.gx - s.gx, this.swimmer.gy - s.gy) <= SHARK_DETECT_RANGE
       && !(this.sharkScareUntil && now < this.sharkScareUntil)) { s.phase = 'charge'; return; }
     const scared = this.sharkScareUntil && now < this.sharkScareUntil;
-    if (now > s.turnAt) { s.targetAngle = s.angle + (Math.random() - 0.5) * Math.PI; s.turnAt = now + 2500 + Math.random() * 4000; }
+    if (now > s.turnAt) { s.targetAngle = s.angle + (random() - 0.5) * Math.PI; s.turnAt = now + 2500 + random() * 4000; }
     let avoid = false;
     for (const st of [3, 5, 7]) {
       const lx = Math.round(s.gx + Math.cos(s.angle) * st * SHARK_NORMAL_SPEED * 60);

@@ -1,211 +1,249 @@
-# M7a 骨架動物（海鷗、螃蟹、兔子、鯊魚）
+# M7a 骨架動物
 
-v1.1（`index.html`，QS-R59a）中四種野生動物的 3D 版本：Blender 腳本建模＋綁骨＋動作 → GLB → three.js View。
-View **只讀** v1.1 原本的狀態物件（欄位名稱、單位、狀態字串都不改），依狀態選動作、插值位置與朝向，並負責動物專屬的地面效果（陰影、蟹洞、足跡、鯊魚水紋）。
+> 海鷗、螃蟹（含食人蟹）、白兔、鯊魚：Blender 腳本建模＋綁骨＋動作 → GLB；three.js View 依 v1.1 狀態切換動作（crossfade）、插值位置與朝向，並畫海鷗地面陰影、螃蟹洞口與足跡、鯊魚水紋。
 
-| 交付 | 路徑 |
+- 分支：`m7a-rigged-animals`
+- 資料夾：`src/animals/rigged/`（測試台邏輯在 `src/animals/rigged/bench/`，正式遊戲不需要）
+- 測試台：`test/animals-rigged.html`
+- 截圖：`docs/screens/m7a/`
+- Blender：`tools/blender/build_{seagull,crab,rabbit,shark}.py`＋`tools/blender/animal_kit.py`
+- GLB：`assets/models/{seagull,crab,rabbit,shark}.glb`
+- v1.1 參考（`reference/Quantum-Beach_v1.1.html`）：§ 14 海鷗（`seagull`、`updateSeagull`、`drawSeagullAt`）、§ 17.5 螃蟹（`crabs`、`updateCrabs`、`drawOneCrabBurrow`、`drawCrabTrails`、`killCrab`）、§ 17.6 白兔（`restRabbit`、`updateRestRabbit`、`drawWhiteRabbitBody`）、鯊魚系統（`shark`、`updateShark`、`drawSharkFin`、`drawSharkTrails`、`SHARK_SINK_MS`）
+
+## 截圖
+
+| 白天 | 黃昏 | 夜晚 |
+|---|---|---|
+| ![](../screens/m7a/three_overview_day.png) | ![](../screens/m7a/three_overview_dusk.png) | ![](../screens/m7a/three_overview_night.png) |
+
+| 檔案 | 內容 |
 |---|---|
-| Blender 腳本 | `tools/blender/animal_kit.py`（共用）、`tools/blender/build_{seagull,crab,rabbit,shark}.py` |
-| 模型 | `assets/models/{seagull,crab,rabbit,shark}.glb` |
-| three.js | `src/animals/rigged/`（`index.js` 匯總、每種動物一個 View、`common.js`、`crabDecals.js`） |
-| 測試台 | `test/animals-rigged.html`（＋ `animals-rigged.js`、`animals-rigged-sim.js`） |
-| 截圖 | `docs/screens/m7a/` |
+| `three_states_{seagull,crab,rabbit,shark}.png` | 狀態機模擬的關鍵狀態（標籤：v1.1 state → 動作），含夜晚 |
+| `three_actions_{seagull,crab,rabbit,shark}.png` | 每個動作一隻並排（`?lineup=`），螃蟹含食人蟹；鯊魚抬出水面看全身 |
+| `three_night_close.png` | 夜晚：只有玩家附近 2 格亮，動物依自己的位置變暗 |
+| `blender_<animal>_{lineup,hero}.png` | Blender EEVEE 預覽（toon＋描邊）：所有動作、水面版鯊魚 |
 
-> **前置文件不存在。** 任務要求先讀的 `docs/ARCHITECTURE.md`、`docs/ART_DIRECTION.md`、`tools/blender/README.md`（M3 Blender 工具庫）在本分支建立時，repo 的任何分支／PR 都還沒有。
-> 因此：(1) Blender 端以 `tools/blender/animal_kit.py` 作為 M7a 自用的最小工具集，介面刻意保持小而獨立，M3 進來後可替換內部實作；(2) 美術規格（toon 三階、描邊色、比例）依任務描述與 v1.1 畫面自訂，集中在本文件「美術參數」一節，日後以 ART_DIRECTION 為準調整；(3) 主程式整合點（場景、座標轉換、地形高度）全部經由 `ctx` 注入，不假設 M0 的實作。沒有建立或修改其他部件擁有的檔案。
+## State 契約
 
----
+View 只讀這些欄位（名稱沿用 v1.1；M9 產生相同形狀），不寫回任何欄位。座標是 v1.1 格座標（浮點，可超出地圖）。
+時間一律毫秒：`sync(state, dtMs, nowMs)` 的 `nowMs` 與 state 裡的時間戳（`shark.sinkStart`）必須是同一個遊戲時鐘（`time.nowMs`）。
 
-## 1. 整合方式
+```js
+// 匯總 View 讀取的 state（任何欄位缺少 / null ＝ 該動物不在場上）
+{
+  seagull:            null | Seagull,
+  crabs:              null | Crab[],
+  crabTrails:         undefined | { [crabIndex]: Array<{ gx, gy, born }> },
+  crabFootprintFrame: number,          // v1.1 幀計數（足跡年齡 = crabFootprintFrame − born）
+  restRabbit:         null | RestRabbit,
+  shark:              null | Shark,
+}
+```
+
+### 海鷗 `seagull`（v1.1 § 14）
+
+| 欄位 | 用途 |
+|---|---|
+| `gx, gy` | 位置 |
+| `altitude` | 0..1；高度 = 地表（水格為水面、地圖外為 `WATER_Y`）＋ `altitude × v1ElevPxToUnits(75)`（≈ 2.18u）。跨不同高度的地形時底線平滑過渡 |
+| `state` | 選動作（下表） |
+| `flightAngle` | 飛行方向（格座標角度 `atan2(dgy, dgx)`）→ yaw；依 yaw 變化率傾斜轉彎（±0.55 rad） |
+| `landFacingRight` | 第一幀就停在地上時推回朝向 |
+| `scaredSpeed` | 驚飛：拍翅 ×1.5 |
+| `carryingCrab` / `carryingFish{hue}` / `carryingFiber` | 嘴上 `socket_beak` 的道具：迷你 crab.glb（播 `Flee` 掙扎）、魚（依 hue 上色）、纖維 |
+
+| v1.1 `state` | 動作 |
+|---|---|
+| `flying_in`、`flying_out`、其他飛行 | `Fly_Flap`（`scaredSpeed` → ×1.5） |
+| `circling`、`nest_circle` | `Fly_Glide`，約每 5.2 秒插入 1.3 秒 `Fly_Flap` |
+| `landing` | altitude ≥ 0.35 → `Fly_Glide`；< 0.35 → `Land` |
+| `perching`、`nest_pickup`、`nest_drop`、`nest_sweep`、`nest_smoke`、`nest_crouch` | 地面速度 > 0.15 u/s → `Walk`，否則 `Perch_Idle` |
+| `taking_off`、`nest_flee` | 從地面起飛（進入時 altitude < 0.15）且 altitude < 0.55 → `TakeOff`；之後 `Fly_Flap` |
+| `hunting`、`fishing_dive` | `Dive` |
+| `flying_out_with_crab`、`flying_out_with_fish`、`nest_carry` | `Carry` |
+| `nest_to_*`（貼地移動） | altitude < 0.05 時同 perching 規則 |
+| `dead` | `Dead_Fall`：羽毛散開，從當時高度以重力落地；`seagull` 變成 null 後屍體再停留 1.6 秒並縮小消失 |
+
+地面陰影：海鷗不投射 shadow map（高空的太陽陰影會偏得很遠），改用正下方的陰影斑，隨高度縮小（1 → 0.42）並變淡（0.34 → 0.07）；地圖外不畫。
+
+### 螃蟹 `crabs[]`、`crabTrails`、`crabFootprintFrame`（v1.1 § 17.5）
+
+| 欄位 | 用途 |
+|---|---|
+| `gx, gy` | 位置；移動方向決定側行（模型左右軸對齊移動方向，取轉動較小的一側，`Walk_Side` timeScale 帶正負號、依速度 ÷ 0.84 u/s） |
+| `bx, by` | 洞口（decal 常駐；食人蟹的洞 ×1.25） |
+| `state` | `hidden` / `peeking` / `lookout` / `wander` / `flee` |
+| `_captured` | 進入 `hidden` 時為真 → 被海鷗叼走：立即消失 |
+| `captureCooldown` | 進入 `hidden` 時 > 0 且沒被叼走 → 被打死（`killCrab`）：`Dead` 翻肚，停留 2.2 秒後縮小消失 |
+| `cannibal: true` 或 `variant: 'cannibal'` | 食人蟹（**v1.1 沒有此欄位，是提議的擴充**；見下方「食人蟹」） |
+| `crabTrails[i][]` = `{ gx, gy, born }` | 足跡點（v1.1 的點同時帶螢幕 `x, y`，View 只用 `gx, gy`；沒有 `gx` 的點略過） |
+| `crabFootprintFrame` | 足跡年齡；前 70% 壽命濃度固定、之後線性淡出（壽命 1800 幀，同 v1.1） |
+
+| 狀態轉換 | 視覺 |
+|---|---|
+| → `peeking` | 從洞口開始 `Burrow_Out`，播到 32% 停格（只露眼睛） |
+| `peeking` → `lookout` | `Burrow_Out` 繼續播完 → `Idle` |
+| `wander` | 移動中 `Walk_Side`；停下 `Idle`，每 3.5–7 秒揮一次 `Pinch` |
+| `flee` | `Flee` |
+| → `hidden`（逃回） | 收回洞口並播 `Burrow_In`（×1.7），播完隱藏 |
+| → `hidden`（`_captured`） | 立即隱藏 |
+| → `hidden`（`captureCooldown` > 0） | `Dead` |
+
+沒有給 `crabTrails` 時，View 依同樣規則（wander 中每 0.18 格一點、30 秒壽命）自己記錄足跡。`crabs` 陣列物件換掉（換地圖）時整批重建（模型池重用，不閃爍）。
+
+### 白兔 `restRabbit`（v1.1 § 17.6）
+
+| 欄位 | 用途 |
+|---|---|
+| `gx, gy` | 位置（v1.1 跳躍中已依 hopT 插值） |
+| `sx, sy, tx, ty` | 本次跳躍起訖 → 朝向 |
+| `hopState`, `hopT` | `hopping` 時以 `hopT` **直接設定**動作時間（`Hop` / `Hop_Long` 內含跳躍弧線與擠壓拉伸），與邏輯位置同步 |
+| `mode` | `roam` / `eatFruit` / `flee` / `vanish` |
+| `vanishT` | 0..1，縮小消失（鑽進草叢） |
+| `pose`（選用） | `'idle' | 'sit' | 'lie'` 強制姿勢（v1.1 沒有；給 M7b／劇情用） |
+
+| 條件 | 動作 |
+|---|---|
+| `mode` = `flee` / `vanish` | `Hop_Long`（flee 依 hopT；vanish 停在最後一格並縮小） |
+| `hopState` = `hopping` | `Hop`（依 hopT） |
+| `mode` = `eatFruit` | `Sit` |
+| 原地停留 > 4 秒 | `Lie` |
+| 原地停留 > 1.6 秒 | `Sit` |
+| 其他 | `Idle` |
+
+### 鯊魚 `shark`（v1.1 鯊魚系統）
+
+| 欄位 | 用途 |
+|---|---|
+| `gx, gy` | 位置 |
+| `angle` | 游動方向（格座標角度）→ yaw（巡邏平滑 4/s、衝刺 9/s；轉彎時 roll） |
+| `speed` | `patrol` 時 `Swim` 的 timeScale（`SHARK_NORMAL_SPEED` 0.012 為 1） |
+| `phase` | `patrol` → `Swim`；`charge` → `Dash`；`sink` → `Bite`（前 680ms）→ `Drag` |
+| `sinkStart` | sink 開始時間（與 `nowMs` 同時鐘；沒有就用 View 自己的計時）；900ms（`SHARK_SINK_MS`）內往下沉 |
+| `born` | 上下起伏的相位 |
+
+GLB 原點在水線、體軸在水下 0.36u，所以常態只有背鰭（約 0.22u）露出水面。淺海海床（`SEABED_Y[0]` = −0.25）放不下這個深度，View 會把鯊魚抬到腹部貼著海床上方（背部與尾鰭上緣露出，像在淺灘衝刺）；下沉也不會穿過海床。背鰭後方每 80ms（衝刺 32ms）在水面產生一個擴散淡出的圓環（v1.1 `drawSharkTrails` 的 3D 版；v1.1 的扁橢圓是等角投影造成的，3D 用正圓）；進入 sink 時一圈水花。
+
+### 事件
+
+無（View 不發出、不訂閱事件）。
+
+## 對外 API
 
 ```js
 import { createRiggedAnimalsView } from './src/animals/rigged/index.js';
 
-const animals = createRiggedAnimalsView({
-  scene,                                   // 必要：動物加到這個 Object3D 底下
-  gridToWorld: (gx, gy, out) => out.set(gx, 0, gy),   // v1.1 格座標 → 世界（預設即此）
-  groundHeight: (gx, gy) => tileTopY(gx, gy),          // 地表高度（沙 / 草 / 石不同高）
-  waterLevel: 0,
-});
-await animals.ready;                       // 四個 GLB 載入完成
-
-// 每幀（v1.1 邏輯跑完之後）：
-animals.update({ seagull, crabs, crabTrails, crabFootprintFrame, restRabbit, shark }, dt, performance.now());
-animals.setNight(nightAmount);             // 0 = 白天、1 = 夜晚（只影響不受光的特效，如鯊魚水紋）
+const animals = createRiggedAnimalsView(ctx);       // 四種動物的匯總 View
+stage.add(animals.object3d);                         // 根節點在原點、不旋轉（View 契約）
+await animals.ready;                                 // 可省略：載入完成前 sync 不會出錯，只是看不到
+animals.sync(state, time.dtMs, time.nowMs);          // 每幀
+animals.dispose();
 ```
 
-`update(state, dt, now)`：`dt` 秒（動作播放、平滑用）；`now` 毫秒，必須與 v1.1 寫進 `shark.sinkStart`、`seagull.deathTime` 的 `performance.now()` 同一時鐘（不給時鯊魚 sink 計時改用 View 自己的時鐘）。state 中缺的欄位當作 `null`（該動物不顯示）。
+也可以單獨使用（各自也是 View；`ready` 為載入 Promise）：
 
-### ctx 欄位
+| 匯出 | `sync` 的 state | 額外成員 |
+|---|---|---|
+| `createSeagullView(ctx)` | `seagull`（或 null） | `getSocket()` → `socket_beak` |
+| `createCrabsView(ctx)` | `{ crabs, crabTrails?, crabFootprintFrame? }` | `instances()`（除錯）、`footprintCount` |
+| `createRabbitView(ctx, opts)` | `restRabbit`（或 null） | `model` |
+| `createSharkView(ctx)` | `shark`（或 null） | `getSocket()` → `socket_jaw`（把玩家掛上去做「拖下水」） |
+| 純函式 | `seagullActionFor(sg, mem)`、`rabbitActionFor(r, idleMs)`、`sharkActionFor(shark, sinkElapsedMs)`、`isCannibal(cs)` | |
+| 常數 | `SEAGULL_CONFIG`、`CRAB_CONFIG`、`RABBIT_CONFIG`、`SHARK_CONFIG`、`*_MODEL`（GLB 路徑） | |
 
-| 欄位 | 型別 | 預設 | 說明 |
-|---|---|---|---|
-| `scene` | `THREE.Object3D` | — | 必要 |
-| `gridToWorld` | `(gx, gy, out?) => Vector3` | `x=gx, y=0, z=gy` | 只用其 x/z；朝向也經由它換算，所以任何映射（含鏡像）都成立 |
-| `groundHeight` | `(gx, gy) => number` | `0` | 動物站立／陰影／decal 的 y |
-| `waterLevel` | `number` | `0` | 鯊魚深度與水紋的基準 |
-| `assetBase` | `string` | `assets/models/`（相對模組解析） | GLB 目錄 |
-| `loader` | `GLTFLoader` | 共用一個 | 可傳主程式的 loader（例如掛 meshopt/KTX2） |
-| `toon` | `{ gradientMap?, outline?, outlineColor?, makeMaterial?(src, mesh) }` | 三階 toon＋描邊 | `makeMaterial` 可完全替換材質（M0/M3 的共用 toon shader） |
-| `castShadow` | `bool` | `false` | 預設用 blob 陰影（貼近 v1.1 的橢圓影子）；開啟則 mesh 也投 shadow map |
+每個 View 另有測試用的 `playAction(name | null, { fade, timeScale })`、`scrubAction(name, t01)`、`actions`、`currentAction`（遊戲中不需要）。
 
-### 每個 View 的公開介面
+**M7b 量子兔**共用 `rabbit.glb`：`createRabbitView(ctx, { materials: { Fur: ctx.materials.hologram({...}), Eye: ... } })`（依 GLB 材質名稱換），或 `{ material }` 全部換成同一個。
 
-`createRiggedAnimalsView` 回傳 `{ seagull, crabs, rabbit, shark, views, ready, update, setNight, dispose }`；各 View：
+### ctx 使用
 
-| 成員 | 說明 |
-|---|---|
-| `object3d` | 根節點（`M7a_Seagull` / `M7a_Crabs` / `M7a_Rabbit` / `M7a_Shark`） |
-| `ready` | Promise |
-| `update(state, dt, now)` | 單獨使用時呼叫（crabs 另收 `{ trails, footprintFrame }`） |
-| `playAction(name \| null, opts?)` | 強制播放某動作（測試台／過場用）；`null` 回到依狀態自動對應 |
-| `actions` / `currentAction` | 動作名稱清單／目前動作 |
-| `getSocket()` | 海鷗 `socket_beak`、鯊魚 `socket_jaw`（主程式可把物件或玩家掛上去） |
-| `crabs.instances()` | 每隻螃蟹的內部實例（除錯用） |
+- `ctx.assets.instantiate('assets/models/<animal>.glb')` 取得複本（SkeletonUtils.clone，骨架獨立）。
+- `ctx.world.gridToWorld` / `tileAt` 取地表高度（水格＝`WATER_Y`）；地圖外視為海面。
+- 不使用 `ctx.events`、`ctx.quality`。不加燈、不改背景／鏡頭。
 
-另外匯出純函式 `seagullActionFor(sg, mem)`、`rabbitActionFor(r, idleTime)`、`sharkActionFor(shark, sinkElapsedMs)`，以及可調參數物件 `SEAGULL_CONFIG`、`CRAB_CONFIG`、`RABBIT_CONFIG`、`SHARK_CONFIG`、`DECAL_CONFIG`。
+### 材質
 
-M7b 量子兔共用兔子 GLB：`createRabbitView(ctx, { material })` 直接換材質（整隻兔子只有一個 mesh／一個材質）。
+| 來源 | 材質 | 備註 |
+|---|---|---|
+| GLB（`fromGLTF` 依名稱轉 toon） | 海鷗 `Feather` `Beak` `Eye`；螃蟹 `Shell` `Eye`；兔子 `Fur` `Eye`；鯊魚 `Skin` `Eye` `Teeth` `Mouth` | 顏色全在頂點色（`COLOR_0`）、base color 白。`darkAnchor: 'object'`（原點在腳底中心／鯊魚水線）。`Eye`/`Teeth`/`Mouth` 不畫輪廓 |
+| 輪廓色 | `Feather #46505c`、`Beak #7a3f12`、`Shell #5a1c0e`、`Fur #5e5852`、`Skin #1d3247` | 白色 base color 的自動輪廓會是灰色，所以 `loadAnimal()` 依名稱改用 `ctx.materials.toon({ …同設定, outlineColor })`（工廠快取、所有複本共用）。見「契約變更請求 1」 |
+| 海鷗陰影斑 | `unlit({ color: '#000', map: 徑向貼圖, transparent, unique })` | 逐幀改 opacity（unique 材質） |
+| 螃蟹洞口 | `toon({ map: canvas 貼圖, transparent, depthWrite: false, outline: false })` | 一個 InstancedMesh，跟沙地一樣受光 |
+| 足跡、鯊魚水紋 | `unlit({ color, opacity: 分 6 級, transparent, depthWrite: false })` | `FadeBuckets`：每個透明度等級一個 InstancedMesh。見「契約變更請求 2」 |
+| 羽毛、魚、纖維 | `toon({ color, outline: false })`（魚身有輪廓） | 小零件 |
 
----
+沒有使用 `adopt()`、沒有自訂 TSL / GLSL。夜晚規則全由 materials 內建的遮罩處理（`three_overview_night.png`：玩家 2 格外全黑）。
 
-## 2. 狀態契約（View 讀取的 v1.1 欄位）
+### 效能（每隻）
 
-座標皆為 v1.1 格座標（浮點，可超出地圖）。View 不寫回任何欄位。
+| | draw call（不含陰影 pass） | 備註 |
+|---|---|---|
+| 海鷗 | 3 primitive ＋ 2 輪廓 ＋ 1 陰影斑 | 17 骨 |
+| 螃蟹 | 2 primitive ＋ 1 輪廓（另一個 mesh 隱藏） | 26 骨；洞口 1 call（全部螃蟹共用）、足跡 ≤ 6 call |
+| 兔子 | 2 ＋ 1 輪廓 | 15 骨 |
+| 鯊魚 | 4 ＋ 1 輪廓 | 10 骨；水紋 ≤ 6 call（≤ 90 個圓環） |
 
-### 2.1 海鷗 `seagull`（v1.1 §14，`let seagull` L6947、`updateSeagull` L7764、`drawSeagullAt` L8022）
+蒙皮動物無法 instancing（各自的骨架與動作時間），數量少（v1.1 同時最多約 1 海鷗、5–8 螃蟹、1 兔、1 鯊）。蒙皮網格關閉視錐剔除（綁定姿勢的包圍球在俯衝、甩尾時不準）。
 
-| 欄位 | 用途 |
-|---|---|
-| `gx, gy` | 位置 |
-| `altitude` | 0..1，高度 = `groundHeight + altitude × flyHeight`（`flyHeight` 2.6u ≈ v1.1 的 75px） |
-| `state` | 選動作（下表） |
-| `flightAngle` | 飛行朝向 `atan2(dgy, dgx)`，經 `gridToWorld` 換成 yaw |
-| `landFacingRight` | 首幀就停在地上時推回朝向 |
-| `scaredSpeed` | 驚飛時拍翅加速（timeScale 1.5） |
-| `carryingCrab` / `carryingFish{hue}` / `carryingFiber` | 嘴上的道具（迷你 crab.glb 掙扎、魚、纖維），掛在 `socket_beak` |
-| `deathTime` | （經 `state==='dead'` 判斷）死亡：羽毛噴散、從當時高度落地；v1.1 400ms 後把 `seagull` 設 null，View 讓屍體再停留 `deadLinger` 秒後縮小消失 |
+### GLB 規格
 
-| v1.1 `state` | 動作 |
-|---|---|
-| `flying_in`, `flying_out`, 其他飛行 | `Fly_Flap`（`scaredSpeed` → ×1.5） |
-| `circling`, `nest_circle` | `Fly_Glide`，約每 5 秒插入 1.3 秒 `Fly_Flap` |
-| `landing` | `altitude ≥ 0.35` → `Fly_Glide`；`< 0.35` → `Land` |
-| `perching`, `nest_pickup`, `nest_drop`, `nest_sweep`, `nest_smoke`, `nest_crouch` | 地面速度 > 0.15 u/s → `Walk`，否則 `Perch_Idle` |
-| `taking_off`, `nest_flee` | 從地面起飛（進入時 altitude < 0.15）且 altitude < 0.55 → `TakeOff`；之後 `Fly_Flap` |
-| `hunting`, `fishing_dive` | `Dive` |
-| `flying_out_with_crab`, `flying_out_with_fish`, `nest_carry` | `Carry` |
-| `nest_to_*`（貼地移動） | altitude < 0.05 時同 perching 規則 |
-| `dead` | `Dead_Fall` |
+共通：1u = 1 格；Blender Z-up、面向 −Y → glTF Y-up、面向 +Z；原點在腳底中心（鯊魚在水線）；材質單面（封閉網格）；頂點屬性 `POSITION, NORMAL, COLOR_0, JOINTS_0, WEIGHTS_0`；動作 30fps、循環動作首尾相同、只保留有用到的 location/scale 軌。
 
-轉彎時依 yaw 變化率傾斜（bank，最多 ±0.55 rad）；地面 blob 陰影隨高度縮小（1 → 0.45）並變淡（0.34 → 0.07）。
-
-### 2.2 螃蟹 `crabs[]`、`crabTrails`、`crabFootprintFrame`（v1.1 §17.5，L9344–9652、`killCrab` L8491）
-
-| 欄位 | 用途 |
-|---|---|
-| `gx, gy` | 位置；移動向量決定側行方向（模型左右軸對齊移動方向，取轉動較小的一側，`Walk_Side` timeScale 帶正負號） |
-| `bx, by` | 洞口位置（洞口 decal 常駐） |
-| `state` | `hidden` / `peeking` / `lookout` / `wander` / `flee` |
-| `_captured` | 進入 `hidden` 時為真 → 被海鷗叼走，立即消失（海鷗嘴上出現迷你螃蟹） |
-| `captureCooldown` | 進入 `hidden` 時 > 0 且未被叼走 → 被打死（`killCrab`）：`Dead` 翻肚，停留 2.2 秒後縮小消失 |
-| `cannibal` 或 `variant === 'cannibal'` | 食人蟹變種（**v1.1 沒有此欄位，是提議的擴充**；見 §4） |
-| `crabTrails[i][]` = `{ gx, gy, born }` | 足跡點（v1.1 點同時帶螢幕 `x, y`，View 只用 `gx, gy`） |
-| `crabFootprintFrame` | 足跡年齡 = `crabFootprintFrame − born`；前 70% 壽命不透明度固定，之後線性淡出（壽命 1800 幀，同 v1.1） |
-
-| 狀態轉換 | 視覺 |
-|---|---|
-| → `peeking` | 從洞口開始 `Burrow_Out`，播到 32% 停格（只露眼睛）＝ v1.1 探頭 |
-| `peeking` → `lookout` | `Burrow_Out` 繼續播完 → `Idle` |
-| `wander` | 移動中 `Walk_Side`（速度 ÷ 0.84 u/s 為 timeScale）；停下 `Idle`，每 3.5–7 秒揮一次 `Pinch` |
-| `flee` | `Flee`（v1.1 逃跑速度 0.22 格/幀，通常一兩幀就回到洞口） |
-| → `hidden`（逃回） | 位置收回洞口並播 `Burrow_In`（×1.7），播完隱藏 |
-| → `hidden`（`_captured`） | 立即隱藏 |
-| → `hidden`（`captureCooldown`>0） | `Dead` |
-
-沒有給 `crabTrails` 時 View 依同樣規則（wander 中每 0.18 格一點）自產足跡。`crabs` 陣列物件換掉（換地圖）時整批重建。
-
-### 2.3 休息陪伴白兔 `restRabbit`（v1.1 §17.6，L1465、`updateRestRabbit` L13965、`drawWhiteRabbitBody` L14119）
-
-| 欄位 | 用途 |
-|---|---|
-| `gx, gy` | 位置（v1.1 跳躍中已由 hopT 插值） |
-| `sx, sy, tx, ty` | 本次跳躍起訖 → 朝向 |
-| `hopState`, `hopT` | `hopping` 時用 `hopT` **直接刷**動作時間（`Hop` / `Hop_Long` 內含跳躍弧線＋擠壓拉伸），與邏輯位置逐格同步 |
-| `mode` | `roam` / `eatFruit` / `flee` / `vanish` |
-| `vanishT` | 0..1，縮小消失（鑽進草叢） |
-| `pose`（選用） | `'idle' \| 'sit' \| 'lie'` 強制姿勢（v1.1 沒有；給 M7b／劇情用） |
-
-| 條件 | 動作 |
-|---|---|
-| `mode` = `flee` / `vanish` | `Hop_Long`（flee 依 hopT 刷；vanish 停在最後一格並縮小） |
-| `hopState` = `hopping` | `Hop`（依 hopT 刷） |
-| `mode` = `eatFruit` | `Sit` |
-| 原地停留 > 4 秒 | `Lie`（陪伴休息） |
-| 原地停留 > 1.6 秒 | `Sit` |
-| 其他 | `Idle`（嗅聞、耳朵動） |
-
-### 2.4 鯊魚 `shark`（v1.1 L11844、`updateShark` L12003、`drawSharkFin` L12288、`drawSharkTrails` L12401）
-
-| 欄位 | 用途 |
-|---|---|
-| `gx, gy` | 位置 |
-| `angle` | 游動方向 → yaw（巡邏時平滑 4/s、衝刺 9/s；轉彎時 roll） |
-| `speed` | `patrol` 時 `Swim` 的 timeScale（以 `SHARK_NORMAL_SPEED` 0.012 為 1） |
-| `phase` | `patrol` → `Swim`；`charge` → `Dash`；`sink` → `Bite`（前 680ms）→ `Drag` |
-| `sinkStart` | sink 計時（與 `now` 同時鐘）；900ms（`SHARK_SINK_MS`）內從 0.36u 深度沉到 1.9u |
-| `born` | 上下起伏的相位 |
-
-常態中軸在水面下 0.36u，只有背鰭（約 0.22u）露出水面。背鰭後方每 80ms（衝刺時 32ms）在水面產生一個擴散、變淡的橢圓水紋（v1.1 `drawSharkTrails` 的 3D 版）；進入 sink 時一圈水花。`getSocket()` 回傳 `socket_jaw`，主程式可把玩家掛上去做「拖下水」（測試台即如此示範）。
-
----
-
-## 3. 資產規格
-
-共通：1u = 1 格；Blender Z-up、面向 −Y → glTF/three.js Y-up、面向 +Z；單一 skinned mesh（螃蟹兩個）、一個材質（Principled＋頂點色 `COLOR_0`），頂點屬性 `POSITION, NORMAL, COLOR_0, JOINTS_0, WEIGHTS_0`；動作 30fps，循環動作首尾相同；只保留真的有用到的 location/scale 軌（多數骨骼只有 rotation）。
-
-| 動物 | 大小 | 骨骼 | 動作（幀數 @30fps） | 插槽 | GLB |
+| 動物 | 大小 | 骨骼 | 動作（幀 @30fps） | 插槽 | GLB |
 |---|---|---|---|---|---|
-| 海鷗 | 翼展 1.0u | 17：root, body, neck, head, tail, wing_upper/fore/hand.L/R, thigh/shin/foot.L/R | Fly_Flap 20、Fly_Glide 60、Land 36、Perch_Idle 90、Walk 24、TakeOff 30、Dive 24、Carry 24、Dead_Fall 30 | `socket_beak` | 149.1 KB |
-| 螃蟹 | 寬 0.35u | 26：root, body, eye.L/R, leg1–4 a/b .L/R, arm/claw/finger.L/R（大螯在螃蟹右側 = −X） | Idle 60、Walk_Side 18、Burrow_In 30、Burrow_Out 42、Pinch 30、Flee 10、Dead 27 | — | 329.3 KB（含食人蟹 mesh） |
-| 兔子 | 0.45u | 15：root, hips, chest, head, tail, ear/ear_tip.L/R, front.L/R, thigh/foot.L/R | Idle 90、Hop 12、Hop_Long 18、Sit 60、Lie 90 | — | 127.7 KB |
-| 鯊魚 | 2.2u | 10：root, spine0, head, jaw, spine1–3, tail, pec.L/R | Swim 60、Dash 18、Bite 24、Drag 36 | `socket_jaw` | 144.3 KB |
+| 海鷗 | 翼展 1.0u | 17：root, body, neck, head, tail, wing_upper/fore/hand.L/R, thigh/shin/foot.L/R | Fly_Flap 20、Fly_Glide 60、Land 36、Perch_Idle 90、Walk 24、TakeOff 30、Dive 24、Carry 24、Dead_Fall 30 | `socket_beak` | 151 KB |
+| 螃蟹 | 寬 0.35u | 26：root, body, eye.L/R, leg1–4 a/b .L/R, arm/claw/finger.L/R（大螯在右側 −X） | Idle 60、Walk_Side 18、Burrow_In 30、Burrow_Out 42、Pinch 30、Flee 10、Dead 27 | — | 329 KB（含食人蟹 mesh） |
+| 兔子 | 0.45u | 15：root, hips, chest, head, tail, ear/ear_tip.L/R, front.L/R, thigh/foot.L/R | Idle 90、Hop 12、Hop_Long 18、Sit 60、Lie 90 | — | 129 KB |
+| 鯊魚 | 2.2u | 10：root, spine0, head, jaw, spine1–3, tail, pec.L/R | Swim 60、Dash 18、Bite 24、Drag 36 | `socket_jaw` | 148 KB |
 
-全部 < 600 KB。One-shot（LoopOnce＋停在最後一格）：海鷗 `Land`、`TakeOff`、`Dead_Fall`；螃蟹 `Burrow_In`、`Burrow_Out`、`Dead`；鯊魚 `Bite`。其餘循環。
+全部 < 600 KB。只播一次並停在最後一格：海鷗 `Land` `TakeOff` `Dead_Fall`；螃蟹 `Burrow_In` `Burrow_Out` `Dead`；鯊魚 `Bite`。
 
-配色（頂點色）：海鷗白身、灰背灰翅、黑翼尖、黃喙紅點、橘腳；螃蟹橘紅殼、淺色腹、大小螯、8 腳、眼柄；兔子白色圓身、長耳粉紅內耳；鯊魚灰藍背、白腹（反蔭蔽）、明顯背鰭、5 道鰓裂、口內與牙齒。
+### 食人蟹：Blender 第二個 mesh（不在 three.js 做參數變形）
 
-### 美術參數（待 ART_DIRECTION 定案後統一）
+`crab.glb` 有兩個 mesh——`Crab_Mesh` 與 `Crab_Cannibal_Mesh`（更深的紅、殼緣／殼頂／螯／膝的尖刺、黃眼），**綁同一副骨架、共用全部動作**；View 依 `cannibal` 切換可見性並整體放大 `CRAB_CONFIG.cannibalScale = 1.6`。
 
-- toon 三階：`[0.60, 0.82, 1.00]`（Blender 預覽 `TOON_BANDS` 與 three.js `TOON_STEPS` 相同）。
-- 反殼描邊色 `#2b2420`；物件空間寬度：海鷗 0.0045、螃蟹 0.0025、兔子 0.0032、鯊魚 0.011。three.js 描邊是同一骨架的第二個 SkinnedMesh（背面、沿蒙皮後法線外推），所以動作中也跟著變形。
-- 地面陰影：blob（徑向漸層），不靠 shadow map。
+1. 尖刺是新增的幾何，參數變形（頂點位移／縮放）做不出來；執行期加 mesh 又要另外處理蒙皮權重。
+2. 同一骨架＝七個動作直接共用，不必複製動畫資料；GLB 只多一份頂點資料（約 +120 KB）。
+3. 「更大」用整體縮放即可，倍率在 three.js 可調，不用重出模型。
 
----
+## 測試台
 
-## 4. 食人蟹變種：Blender 第二個 mesh（不在 three.js 做參數變形）
+`test/animals-rigged.html`（`createHarness`，20×18 海灘：gx 0–4 深海、5–6 淺海、7–13 沙、14–19 草、右上角石頭）。
 
-**決定：** `crab.glb` 內有兩個 mesh——`Crab_Mesh`（一般）與 `Crab_Cannibal_Mesh`（更暗的紅、殼緣／殼頂／螯／膝的尖刺、黃眼），**綁在同一副骨架、共用同一組動作**。three.js 依 `cannibal` 切換 mesh 可見性，並把模型整體放大 `CRAB_CONFIG.cannibalScale = 1.6`。
+- **狀態機模擬**（預設）：`src/animals/rigged/bench/sim.js` 是 v1.1 動物邏輯的精簡移植（常數同名、60Hz 固定步進），產生與 v1.1 相同欄位的 state；自動劇本輪流讓海鷗飛入／捕魚／獵蟹、玩家休息與起身（兔子出現／逃跑）、玩家下水（鯊魚衝刺→拖下水）。harness 的假玩家就是模擬裡的玩家：點擊地形移動，未休息時會驚動動物。
+- **動作展示**：四種動物固定在場上，GUI「部件 → 動作展示」每個動作一個按鈕（鏡頭自動對準），可搭配 harness 的轉盤、晝夜、縮放；鯊魚可抬出水面看全身。
+- GUI「部件 → 狀態機模擬」：海鷗飛入／捕魚／俯衝抓螃蟹／驚飛／打死、螃蟹出洞／驚嚇／打死、食人蟹切換、玩家休息／起身、鯊魚重生／玩家下水／驚走；鏡頭跟隨任一動物。左下角 HUD 顯示每隻動物的 v1.1 state → 目前動作。
+- URL 參數（另有 harness 的 `?time=` `?zoom=` `?turntable=1` 等）：
 
-**理由：**
-1. 尖刺是新增的幾何，參數變形（頂點位移／縮放）做不出來；在 shader 裡長刺或執行期加 mesh 都要另外處理蒙皮權重。
-2. 同一骨架＝七個動作直接共用，不必複製動畫資料；Blender 端兩個 mesh 共用骨架與動作，GLB 只多出一份頂點資料（約 +120 KB，總計 329 KB 仍在預算內）。
-3. 「更大」用整體縮放即可，不影響造型；縮放倍率在 three.js 可調，不用重出模型。
-4. 描邊 mesh 掛在各自的 mesh 底下，切換可見性時一起切換。
+| 參數 | 說明 |
+|---|---|
+| `?mode=show` | 直接進動作展示 |
+| `?scene=<名稱>` | 確定性情境（固定亂數種子快轉到條件成立後暫停，鏡頭與夜晚光圈對準主角）：`overview`、`gull-in`、`gull-land`、`gull-perch`、`gull-hunt`、`gull-carry`、`gull-fish`、`gull-dead`、`crab-peek`、`crab-wander`、`crab-flee`、`crab-dead`、`cannibal`、`rabbit`、`rabbit-flee`、`rabbit-lie`、`shark-patrol`、`shark-charge`、`shark-sink`（`&freeze=0` 快轉後繼續播） |
+| `?lineup=<seagull\|crab\|rabbit\|shark>&pose=0..1` | 每個動作一隻並排（附名稱）；`pose` 停在動作的該時間點 |
+| `?seed=<n>&ff=<秒>&freeze=1` | 自訂種子快轉 |
+| `?focus=<animal>` | 鏡頭跟隨 |
 
-v1.1 沒有食人蟹，所以這是**提議的擴充欄位**：螃蟹物件上 `cannibal: true`（或 `variant: 'cannibal'`）。
+截圖指令（全部 exit 0、無 console 錯誤）：
 
----
+```bash
+node tools/screenshot.mjs test/animals-rigged.html docs/screens/m7a/three_overview.png --all-times --zoom 1 --params "scene=overview"
+```
 
-## 5. 座標與朝向
+```bash
+node tools/screenshot.mjs test/animals-rigged.html out.png --zoom 2.5 --dpr 2 --params "lineup=crab&pose=0.35"
+```
 
-- 預設 `gridToWorld`：`x = gx, z = gy`。鏡頭放在 (+x, +y, +z) 方向看向原點時，螢幕方向與 v1.1 等角投影一致（gx 增加 → 右下、gy 增加 → 左下）。
-- 朝向一律由 v1.1 的格座標角度經 `gridToWorld` 換算（`gridAngleToYaw`），主程式改映射不用改 View。
-- v1.1 的高度（px）換算：TH=28px、HH=14 → 1 格 ≈ 28px 斜向；海鷗 altitude 1 = 75px ≈ 2.6u。
+```bash
+node tools/screenshot.mjs test/animals-rigged.html out.png --zoom 2.5 --dpr 2 --time night --params "scene=shark-sink"
+```
 
----
+`three_states_*.png` / `three_actions_*.png` 是上述單張截圖（`--dpr 2`）以主角為中心裁切後拼成的。`docs/screens/m7a/*.png` 都轉成 256 色調色盤 PNG（toon 畫面肉眼無差，檔案約 1/3）：
 
-## 6. 重建模型與預覽圖
+```bash
+python -c "import glob;from PIL import Image;[Image.open(f).convert('RGB').quantize(256,method=Image.Quantize.MEDIANCUT).save(f,optimize=True) for f in glob.glob('docs/screens/m7a/*.png')]"
+```
+
+### 重建模型
 
 需要 Blender 5.0（`blender` 執行檔，或 `pip install bpy`＝Blender as a Python module，Python 3.11）：
 
@@ -213,60 +251,38 @@ v1.1 沒有食人蟹，所以這是**提議的擴充欄位**：螃蟹物件上 `
 blender -b -P tools/blender/build_seagull.py -- [--no-render] [--out DIR] [--screens DIR]
 ```
 
-或
-
 ```bash
-python tools/blender/build_seagull.py
+python tools/blender/build_seagull.py --no-render
 ```
 
-每支腳本：建模 → 綁骨 → 動作 → 匯出 `assets/models/<animal>.glb` → （未加 `--no-render` 時）toon＋描邊 EEVEE 算圖 `docs/screens/m7a/blender_<animal>_{lineup,hero}.png`。無頭環境算 EEVEE 需要 EGL（Debian/Ubuntu：`libegl1 libgl1-mesa-dri`）。
+每支腳本：建模 → 綁骨 → 動作 → 匯出 `assets/models/<animal>.glb` →（未加 `--no-render` 時）toon＋描邊 EEVEE 算圖 `docs/screens/m7a/blender_<animal>_{lineup,hero}.png`。無頭環境算 EEVEE 需要 EGL（Debian/Ubuntu：`libegl1 libgl1-mesa-dri`）。
 
-`docs/screens/m7a/*.png` 已轉為 256 色調色盤 PNG（toon 畫面肉眼無差、檔案約 1/3）。重算後若要同樣處理：
+`animal_kit.py`：`MeshBuilder`（橢球、放樣 loft、錐體；部件以剛性或沿鏈混合指定權重；`use('Beak')` 切換材質槽）、`build_armature`、`add_socket`、`Pose`／`Rig`（以骨架空間軸描述旋轉，自動換成 bone-local）、`make_action`（逐格取樣 pose 函式、修正四元數符號、刪掉沒用到的 loc/scale 軌）、`export_glb`、預覽用 `toon_material`／`make_outline`／`lineup`。
 
-```bash
-python -c "import glob;from PIL import Image;[Image.open(f).convert('RGB').quantize(256,method=Image.Quantize.MEDIANCUT).save(f,optimize=True) for f in glob.glob('docs/screens/m7a/*.png')]"
-```
+## 已知限制
 
-`animal_kit.py` 提供：`MeshBuilder`（橢球、放樣 loft、錐體，部件以剛性或沿鏈混合指定權重）、`build_armature`、`add_socket`、`Pose`／`Rig`（以骨架空間軸描述旋轉，自動換成 bone-local）、`make_action`（逐格取樣 pose 函式、修正四元數符號、刪掉沒用到的 loc/scale 軌）、`export_glb`、預覽用 `toon_material`／`make_outline`／`lineup`。
+- **M3 的 `tools/blender/lib/` 還沒有內容**（只有預定說明），所以先用自己的 `tools/blender/animal_kit.py`（介面小而獨立）；M3 的工具庫進來後可換掉內部實作，腳本不必大改。
+- **配色與 ART_DIRECTION 的差異**：螃蟹依需求做成「橘紅殼」（ART_DIRECTION 色票寫沙色 `#9b8e62`、眼與鉗尖 `#3d2a08`，眼與鉗尖已用深色）；鯊魚依需求做成「灰藍背」`#5c7c97`（色票為 v1.1 的 `#1a4a7a`/`#154080`，toon 暗部下太接近黑）。需要時只改 `build_crab.py` / `build_shark.py` 的 `PAL` / `C` 重出。
+- 材質名稱與 `src/animals/README.md` 的建議略有不同：螃蟹沒有獨立的 `Claw`、鯊魚沒有 `Fin`/`Belly`（顏色在頂點色，分材質只會多 draw call）；鯊魚多了 `Teeth`/`Mouth`（不畫輪廓）。
+- 海鷗、白兔的白色在 toon 暗部偏灰藍（受光方向決定），屬 M1 光照設定，未在 View 裡補償。
+- 羽毛、白兔消失、死亡螃蟹都用「縮小」代替淡出（toon 不透明材質，不為少數物件開透明排序）。
+- 鯊魚水紋在慢速巡邏時是同心圓（v1.1 同樣是在背鰭後方疊橢圓），衝刺時改成短命、擴散快的尾流。
+- 食人蟹欄位（`cannibal` / `variant`）、白兔 `pose` 是提議的擴充，v1.1 沒有。
+- 測試台模擬只移植了 M7a 需要的部分（沒有築巢、`fishes` 只給海鷗捕魚用）；正式邏輯屬 M9。
+- 截圖只在 headless Chromium（SwiftShader WebGL2）驗證；WebGPU 後端未截圖（`--webgpu` 走離屏），程式不依賴後端特性。
 
----
+## 契約變更請求
 
-## 7. 測試台 `test/animals-rigged.html`
+### 1
+- 檔案：src/render/materials.js（`fromGLTF`）
+- 需求：頂點色 GLB 的輪廓色。例如讀 glTF 材質 `extras.outlineColor`，或 `fromGLTF(root, { outlineColors: { Shell: '#5a1c0e' } })`
+- 理由：動物顏色全在頂點色、base color 是白色，自動輪廓色（基本色的深色版）一律變成灰色；ART_DIRECTION 要求「物件本身的深色系」
+- 暫時做法：`src/animals/rigged/common.js` 的 `loadAnimal()` 依材質名稱改用 `ctx.materials.toon({ …同設定, outlineColor })`（合併後可刪）
+- 影響：只新增選項，預設行為不變
 
-```bash
-python3 -m http.server 8000
-```
-
-然後開 `http://localhost:8000/test/animals-rigged.html`（three r187 由 jsDelivr CDN 載入，importmap 在 HTML 內）。
-
-- **狀態機模擬**：`animals-rigged-sim.js` 移植 v1.1 的 `updateSeagull`（不含築巢）、`updateCrabs`、`updateRestRabbit`、鯊魚 patrol/charge/sink，常數照抄，60Hz 固定步進，產生與 v1.1 同欄位的 state。「自動劇本」會輪流讓海鷗飛入→盤旋→降落（每 3 隻有一隻去捕魚、一隻去抓螃蟹）、玩家休息／起身（兔子出現／逃跑）、玩家下水（鯊魚衝刺→拖下水）。也有手動按鈕：海鷗飛入／捕魚／抓螃蟹／驚飛／打死、螃蟹出洞／驚嚇／打死、食人蟹、鯊魚重生／驚走、速度、暫停、單步、鏡頭跟隨。
-- **動作展示**：每種動物固定在場上，每個動作一個按鈕（`playAction`），「↺ 自動」回到依狀態對應；鯊魚可浮上水面看全身。
-- **畫面**：晝↔夜、轉盤（OrbitControls autoRotate）、描邊開關、水面不透明度。
-- HUD 即時顯示每隻動物的 v1.1 state → 目前動作。`window.bench` 提供 `advance(sec)`、`advanceUntil(pred)`、`snap(kind)` 等自動化介面。
-
-地形、水面、玩家膠囊只是測試台的替身（正式地形／水／角色屬其他部件）。
-
----
-
-## 8. 截圖（`docs/screens/m7a/`）
-
-| 檔案 | 內容 |
-|---|---|
-| `blender_<animal>_lineup.png` | Blender toon 預覽：每個動作的代表姿勢（螃蟹含食人蟹） |
-| `blender_<animal>_hero.png` | Blender 單隻特寫 |
-| `three_actions_<animal>.png` | three.js 測試台「動作展示」：每個動作一格 |
-| `three_states_<animal>.png` | three.js 狀態機模擬：v1.1 state → 動作的實際畫面 |
-| `three_overview_day.png` / `three_overview_night.png` | 全場（白天／夜晚） |
-| `three_bench_sim.png` / `three_bench_showcase.png` / `three_bench_night.png` | 測試台 GUI |
-
----
-
-## 9. 驗證與已知限制
-
-已驗證（headless Chromium＋SwiftShader，Playwright 驅動 `window.bench`）：四種動物所有 25 個動作在 three.js 中正確播放；模擬中每個狀態轉換對應到預期動作（見 `three_states_*.png` 的 HUD）；全程無 console error。GLB 結構（skin、joints、`COLOR_0`、動作名稱、插槽）以腳本檢查過。
-
-尚未處理／需整合時確認：
-- 海鷗築巢狀態（`nest_*`）有動作對應，但測試台模擬沒有移植築巢流程，只做了程式層面的對應。
-- 鯊魚水下身體的可見度取決於正式水面材質；測試台的水是半透明平面（不透明度可調）。
-- 螃蟹 `Flee` 在 v1.1 速度下通常只出現一兩幀（逃跑幾乎是瞬間回洞）；動作本身完整，若主程式放慢逃跑速度就會看到。
-- 日後 M3 Blender 工具庫、M0 的 toon 共用材質進來時：Blender 端替換 `animal_kit.py` 內部、three.js 端用 `ctx.toon.makeMaterial` 接上即可，GLB 與狀態契約不變。
+### 2
+- 檔案：src/render/materials.js（`unlit`）
+- 需求：InstancedMesh 每個 instance 的不透明度（例如 `unlit({ instanceOpacity: true })` 讀 `InstancedBufferAttribute('instanceOpacity')`）
+- 理由：足跡、水紋、腳印這類會各自淡出的小平面很常見（M8 特效、M5 也會用到）；不能寫 GLSL，用 `adopt()` 自寫又和其他材質不一致
+- 暫時做法：`common.js` 的 `FadeBuckets`：透明度量化成 6 級、每級一個 InstancedMesh（多 5 個 draw call）
+- 影響：只新增選項，預設行為不變

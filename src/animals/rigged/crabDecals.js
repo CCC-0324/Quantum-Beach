@@ -1,19 +1,31 @@
-// M7a 螃蟹地面 decal：洞口（小凹洞＋周圍散沙）與足跡（細小點狀印痕，漸淡）。
-// 對應 v1.1 drawOneCrabBurrow / drawCrabTrails。材質用 Lambert → 跟著場景光變暗（夜晚自然變黑）。
-import * as THREE from 'three';
+// ═══════════════════════════════════════════════════════════════════════════
+// src/animals/rigged/crabDecals.js — M7a 螃蟹地面 decal
+// ───────────────────────────────────────────────────────────────────────────
+// 洞口（凹洞＋周圍被挖出的散沙；v1.1 drawOneCrabBurrow）與點狀足跡（漸淡；v1.1 drawCrabTrails）。
+// 洞口：一個 InstancedMesh（toon＋貼圖，跟沙地一樣受光）；足跡：FadeBuckets（unlit 分桶）。
+// 兩者都在夜晚遮罩內（materials 內建），不需要另外處理晝夜。
+// ═══════════════════════════════════════════════════════════════════════════
+import { CanvasTexture, SRGBColorSpace, InstancedMesh, CircleGeometry, Matrix4, Quaternion, Vector3, DynamicDrawUsage } from 'three';
+import { FadeBuckets, flatQuad } from './common.js';
 
 export const DECAL_CONFIG = {
-  burrowSize: 0.5,          // 洞口 decal 邊長（u）
-  footprintLifeFrames: 1800, // v1.1 CRAB_FOOTPRINT_LIFETIME（60fps ≈ 30 秒）
-  footprintAlpha: 0.32,      // 最濃時的不透明度（v1.1 線條 0.22；點狀較小所以略加深）
-  footprintDot: 0.03,        // 單一點印直徑（u）
-  footprintSide: 0.05,       // 左右腳印離中線距離
-  maxDots: 2400,
+  burrowSize: 0.5,            // 洞口 decal 邊長（u）
+  footprintLifeFrames: 1800,  // v1.1 CRAB_FOOTPRINT_LIFETIME（60fps ≈ 30 秒）
+  footprintOpacity: 0.5,     // 最濃時的不透明度（v1.1 線條 0.22；點狀較小所以略加深）
+  footprintColor: '#6a5234',
+  footprintDot: 0.042,        // 單一點印直徑（u）
+  footprintSide: 0.055,       // 左右爪印離中線距離
+  maxDots: 1600,
 };
 
-let _burrowTex = null;
+/** v1.1 足跡透明度曲線（drawCrabTrails）：前 70% 壽命維持 0.22，之後線性淡出。 */
+export function footprintAlpha(ageFrames, lifeFrames = DECAL_CONFIG.footprintLifeFrames) {
+  const t = ageFrames / lifeFrames;
+  if (t >= 1 || t < 0) return 0;
+  return t < 0.7 ? 0.22 : (1 - (t - 0.7) / 0.3) * 0.22;
+}
+
 function burrowTexture() {
-  if (_burrowTex) return _burrowTex;
   const S = 128;
   const cv = document.createElement('canvas');
   cv.width = cv.height = S;
@@ -30,8 +42,7 @@ function burrowTexture() {
   const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
   for (let i = 0; i < 70; i++) {
     const a = rnd() * Math.PI * 2, r = S * (0.2 + rnd() * 0.26);
-    const light = rnd() < 0.6;
-    g.fillStyle = light ? 'rgba(246,230,186,0.9)' : 'rgba(176,150,98,0.7)';
+    g.fillStyle = rnd() < 0.6 ? 'rgba(246,230,186,0.9)' : 'rgba(176,150,98,0.7)';
     g.beginPath(); g.arc(cx + Math.cos(a) * r, cy + Math.sin(a) * r * 0.9, 1 + rnd() * 2.2, 0, Math.PI * 2); g.fill();
   }
   // 洞緣陰影＋洞口
@@ -47,110 +58,95 @@ function burrowTexture() {
   g.strokeStyle = 'rgba(250,236,196,0.8)';
   g.lineWidth = 2;
   g.beginPath(); g.ellipse(cx, cy - 1, S * 0.15, S * 0.12, 0, Math.PI * 1.1, Math.PI * 1.9); g.stroke();
-  _burrowTex = new THREE.CanvasTexture(cv);
-  _burrowTex.colorSpace = THREE.SRGBColorSpace;
-  return _burrowTex;
+  const tex = new CanvasTexture(cv);
+  tex.colorSpace = SRGBColorSpace;
+  return tex;
 }
 
-let _dotTex = null;
-function dotTexture() {
-  if (_dotTex) return _dotTex;
-  const S = 32;
-  const cv = document.createElement('canvas');
-  cv.width = cv.height = S;
-  const g = cv.getContext('2d');
-  const grd = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
-  grd.addColorStop(0, 'rgba(255,255,255,1)');
-  grd.addColorStop(0.6, 'rgba(255,255,255,0.85)');
-  grd.addColorStop(1, 'rgba(255,255,255,0)');
-  g.fillStyle = grd;
-  g.fillRect(0, 0, S, S);
-  _dotTex = new THREE.CanvasTexture(cv);
-  return _dotTex;
-}
-
-const _flat = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
-let _burrowMat = null;
-
-export function createBurrowDecal() {
-  if (!_burrowMat) {
-    _burrowMat = new THREE.MeshLambertMaterial({
-      map: burrowTexture(), transparent: true, depthWrite: false,
-      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+/** 所有洞口共用一個 InstancedMesh */
+export class BurrowLayer {
+  constructor(ctx, capacity = 32) {
+    this.texture = burrowTexture();
+    const mat = ctx.materials.toon({
+      map: this.texture, transparent: true, depthWrite: false, outline: false, name: 'm7aCrabBurrow',
     });
-    _burrowMat.name = 'M_CrabBurrow';
-  }
-  const m = new THREE.Mesh(_flat, _burrowMat);
-  m.name = 'CrabBurrow';
-  m.scale.setScalar(DECAL_CONFIG.burrowSize);
-  m.renderOrder = 1;
-  m.receiveShadow = true;
-  return m;
-}
-
-/** 點狀足跡：InstancedMesh＋每個 instance 的透明度（aAlpha）。 */
-export class FootprintLayer {
-  constructor(maxDots = DECAL_CONFIG.maxDots) {
-    const geo = new THREE.InstancedBufferGeometry().copy(_flat);
-    this.alpha = new THREE.InstancedBufferAttribute(new Float32Array(maxDots), 1);
-    this.alpha.setUsage(THREE.DynamicDrawUsage);
-    geo.setAttribute('aAlpha', this.alpha);
-    const mat = new THREE.MeshLambertMaterial({
-      color: 0x7a6040, map: dotTexture(), transparent: true, depthWrite: false,
-      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
-    });
-    mat.name = 'M_CrabFootprint';
-    mat.onBeforeCompile = (sh) => {
-      sh.vertexShader = 'attribute float aAlpha;\nvarying float vAlpha;\n' + sh.vertexShader.replace(
-        '#include <begin_vertex>', '#include <begin_vertex>\n  vAlpha = aAlpha;');
-      sh.fragmentShader = 'varying float vAlpha;\n' + sh.fragmentShader.replace(
-        '#include <map_fragment>', '#include <map_fragment>\n  diffuseColor.a *= vAlpha;');
-    };
-    this.mesh = new THREE.InstancedMesh(geo, mat, maxDots);
-    this.mesh.name = 'CrabFootprints';
-    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.material = mat;
+    this.mesh = new InstancedMesh(flatQuad(), mat, capacity);
+    this.mesh.name = 'CrabBurrows';
+    this.mesh.instanceMatrix.setUsage(DynamicDrawUsage);
+    this.mesh.count = 0;
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 1;
-    this.mesh.count = 0;
-    this.max = maxDots;
-    this._m = new THREE.Matrix4();
-    this._q = new THREE.Quaternion();
-    this._s = new THREE.Vector3();
-    this._p = new THREE.Vector3();
-    this._up = new THREE.Vector3(0, 1, 0);
+    this.mesh.castShadow = false;
+    this.mesh.receiveShadow = true;
+    this.capacity = capacity;
+    this._m = new Matrix4();
+    this._s = new Vector3();
+    this._q = new Quaternion();
+    this._p = new Vector3();
   }
 
-  /** points: [{ x, y, z, dx, dz, alpha }]，每點畫左右兩個小點（間隔錯開＝點狀爪印）。 */
+  /** list: [{ x, y, z, rot, scale }] */
+  set(list) {
+    const n = Math.min(list.length, this.capacity);
+    for (let i = 0; i < n; i++) {
+      const b = list[i];
+      const s = DECAL_CONFIG.burrowSize * (b.scale ?? 1);
+      this._p.set(b.x, b.y + 0.006, b.z);
+      this._q.setFromAxisAngle(_up, b.rot ?? 0);
+      this._s.set(s, 1, s);
+      this.mesh.setMatrixAt(i, this._m.compose(this._p, this._q, this._s));
+    }
+    this.mesh.count = n;
+    this.mesh.visible = n > 0;
+    this.mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  dispose() { this.mesh.dispose(); this.mesh.removeFromParent(); this.material.dispose(); this.texture.dispose(); }
+}
+
+const _up = new Vector3(0, 1, 0);
+
+/** 點狀足跡：每個軌跡點畫左右兩個小圓點（前後錯開＝爪印） */
+export class FootprintLayer {
+  constructor(ctx) {
+    this.geometry = new CircleGeometry(0.5, 7).rotateX(-Math.PI / 2);
+    this.buckets = new FadeBuckets(ctx, this.geometry, {
+      color: DECAL_CONFIG.footprintColor, maxOpacity: DECAL_CONFIG.footprintOpacity, levels: 6,
+      capacity: DECAL_CONFIG.maxDots, name: 'm7aCrabFootprint', renderOrder: 1,
+    });
+    this._m = new Matrix4();
+    this._q = new Quaternion();
+    this._s = new Vector3();
+    this._p = new Vector3();
+  }
+
+  addTo(parent) { this.buckets.addTo(parent); return this; }
+
+  /** points: [{ x, y, z, dx, dz, alpha }]（alpha 為 v1.1 的 0..0.22） */
   set(points) {
     const cfg = DECAL_CONFIG;
-    let n = 0;
-    for (let i = 0; i < points.length && n < this.max - 1; i++) {
+    this.buckets.begin();
+    for (let i = 0; i < points.length; i++) {
       const p = points[i];
       if (p.alpha <= 0.004) continue;
       const len = Math.hypot(p.dx, p.dz) || 1;
-      const sx = -p.dz / len, sz = p.dx / len;            // 側向單位向量
       const fx = p.dx / len, fz = p.dz / len;
+      const sx = -fz, sz = fx;                       // 側向單位向量
+      this._q.setFromAxisAngle(_up, Math.atan2(fx, fz));
       for (const side of [-1, 1]) {
         const stagger = side * 0.012 * (i % 2 ? 1 : -1);
-        this._p.set(p.x + sx * cfg.footprintSide * side + fx * stagger, p.y + 0.004, p.z + sz * cfg.footprintSide * side + fz * stagger);
-        const sc = cfg.footprintDot * (0.8 + 0.4 * ((i * 7 + (side > 0 ? 3 : 0)) % 5) / 5);
+        this._p.set(p.x + sx * cfg.footprintSide * side + fx * stagger, p.y + 0.008,
+          p.z + sz * cfg.footprintSide * side + fz * stagger);
+        const sc = cfg.footprintDot * (0.8 + (0.4 * ((i * 7 + (side > 0 ? 3 : 0)) % 5)) / 5);
         this._s.set(sc, 1, sc * 0.8);
-        this._q.setFromAxisAngle(this._up, Math.atan2(fx, fz));
-        this._m.compose(this._p, this._q, this._s);
-        this.mesh.setMatrixAt(n, this._m);
-        this.alpha.array[n] = p.alpha * cfg.footprintAlpha / 0.22;
-        n++;
+        this.buckets.push(this._m.compose(this._p, this._q, this._s), p.alpha / 0.22);
       }
     }
-    this.mesh.count = n;
-    this.mesh.instanceMatrix.needsUpdate = true;
-    this.alpha.needsUpdate = true;
+    this.buckets.end();
   }
-}
 
-/** v1.1 足跡透明度曲線（drawCrabTrails）：前 70% 壽命維持 0.22，之後線性淡出。 */
-export function footprintAlpha(ageFrames, lifeFrames = DECAL_CONFIG.footprintLifeFrames) {
-  const t = ageFrames / lifeFrames;
-  if (t >= 1) return 0;
-  return t < 0.7 ? 0.22 : (1 - (t - 0.7) / 0.3) * 0.22;
+  get count() { return this.buckets.total; }
+
+  dispose() { this.buckets.dispose(); this.geometry.dispose(); }
 }

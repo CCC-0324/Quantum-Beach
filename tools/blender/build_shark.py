@@ -10,6 +10,7 @@ import math
 import os
 import sys
 
+sys.dont_write_bytecode = True   # 不在 repo 裡留下 __pycache__
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import animal_kit as K  # noqa: E402
 from animal_kit import Pose  # noqa: E402
@@ -41,7 +42,7 @@ def counter_shade(c, n):
 
 
 def build_mesh(arm):
-    mb = K.MeshBuilder(BONE_NAMES)
+    mb = K.MeshBuilder(BONE_NAMES, ('Skin', 'Eye', 'Teeth', 'Mouth'))
     body = [(-1.1, -0.03, 0.0, 0.0), (-1.085, -0.028, 0.035, 0.028), (-1.02, -0.02, 0.085, 0.07),
             (-0.9, -0.01, 0.14, 0.12), (-0.72, 0.0, 0.185, 0.16), (-0.5, 0.01, 0.212, 0.19),
             (-0.25, 0.012, 0.22, 0.198), (0.0, 0.006, 0.2, 0.18), (0.28, 0.0, 0.152, 0.135),
@@ -49,25 +50,32 @@ def build_mesh(arm):
     mb.loft([((0, y, z), rx, rz) for y, z, rx, rz in body], counter_shade, SPINE_W, U=(1, 0, 0), V=(0, 0, 1), n=18)
     # 眼、鰓裂（五道細長橢球貼在體側）
     for sx in (1, -1):
+        mb.use('Eye')
         mb.ellipsoid((0.118 * sx, -0.86, 0.035), (0.016, 0.022, 0.02), C['eye'], 'head', seg=(8, 6))
+        mb.use('Skin')
         for k in range(5):
             y = -0.66 + k * 0.032
             mb.ellipsoid((0.2 * sx, y, -0.005), (0.006, 0.005, 0.058 - 0.004 * k), C['gill'],
                          K.chain('y', [(-0.6, 'head'), (-0.5, 'spine0')]), rot=(0, 0, 0), seg=(6, 6))
     # 口腔（張口時才看得到）＋上排牙
+    mb.use('Mouth')
     mb.ellipsoid((0, -0.82, -0.07), (0.11, 0.15, 0.05), C['mouth'], 'head', seg=(12, 7))
+    mb.use('Teeth')
     for k in range(9):
         a = math.radians(-70 + k * 17.5)
         x, y = 0.105 * math.sin(a), -0.80 - 0.15 * math.cos(a)
         mb.cone((x, y, -0.085), (x, y - 0.005, -0.125), 0.011, 0.0, C['tooth'], 'head', n=4)
     # 下顎＋下排牙
+    mb.use('Skin')
     mb.loft([((0, -0.68, -0.1), 0.15, 0.055), ((0, -0.82, -0.105), 0.13, 0.045),
              ((0, -0.93, -0.098), 0.08, 0.03), ((0, -0.985, -0.09), 0.0, 0.0)],
             lambda c, n: C['mouth'] if n.z > 0.75 else C['belly'], 'jaw', U=(1, 0, 0), V=(0, 0, 1), n=12)
+    mb.use('Teeth')
     for k in range(7):
         a = math.radians(-60 + k * 20)
         x, y = 0.09 * math.sin(a), -0.80 - 0.13 * math.cos(a)
         mb.cone((x, y, -0.07), (x, y - 0.004, -0.04), 0.01, 0.0, C['tooth'], 'jaw', n=4)
+    mb.use('Skin')
     # 背鰭（明顯、後掠）
     mb.loft([((0, -0.06, 0.14), 0.2, 0.032), ((0, 0.03, 0.3), 0.125, 0.022), ((0, 0.095, 0.45), 0.066, 0.014),
              ((0, 0.142, 0.555), 0.022, 0.006), ((0, 0.158, 0.585), 0.0, 0.0)],
@@ -102,7 +110,7 @@ def build_mesh(arm):
             lambda c, n: C['tip'] if c.z < -0.15 else C['fin'], K.chain('y', [(0.78, 'spine3'), (0.84, 'tail')]),
             U=K.Vector((0, 0.5, 0.45)).normalized(), V=(1, 0, 0), n=10, smooth=False)
     _ = up_axis
-    return mb.to_object('Shark_Mesh', arm, K.export_material('M_Shark'))
+    return mb.to_object('Shark_Mesh', arm)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -165,6 +173,8 @@ def a_drag(t):
     return p
 
 
+SWIM_DEPTH = 0.36     # 體軸在水線下的深度（2.2u 鯊魚 → 背鰭頂約露出 0.22u）
+
 ACTIONS = [
     ('Swim', 60, a_swim),
     ('Dash', 18, a_dash),
@@ -182,7 +192,11 @@ def main():
     rig = K.Rig(arm)
     for name, n, fn in ACTIONS:
         K.make_action(rig, name, n, fn)
+    # GLB 原點＝水線（ARCHITECTURE：鯊魚以水線為原點，darkAnchor 也據此取樣）：
+    # 匯出時把整副骨架下沉 SWIM_DEPTH，平常巡游只有背鰭露出水面；預覽圖仍以體軸為原點。
+    arm.location.z = -SWIM_DEPTH
     K.export_glb(os.path.join(opts['out'], 'shark.glb'))
+    arm.location.z = 0.0
     if not opts['render']:
         return
     K.setup_preview_scene(ground_color='#d6c79c', ground_z=-0.45)

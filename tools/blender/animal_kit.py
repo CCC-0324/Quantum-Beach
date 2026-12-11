@@ -7,7 +7,8 @@
 設計原則（與 docs/modules/m7a-rigged-animals.md 一致）：
   * 座標：Blender Z-up、動物面向 -Y；glTF 匯出後即 three.js 的 Y-up、面向 +Z。1 Blender unit = 1 遊戲格 (u)。
   * 網格：由「部件」（橢球、放樣 loft、錐體）組成單一 mesh；顏色寫在 CORNER 域的 byte 顏色屬性 "Color"
-    （glTF COLOR_0），整隻動物只用一個材質 → three.js 端一個 draw call，換材質（量子兔等）也只換一個。
+    （glTF COLOR_0）。材質只依 ARCHITECTURE §9.4 命名約定分成少數幾個槽（例如 Feather / Beak / Eye），
+    three.js 端 materials.fromGLTF() 依名稱換成 toon（Eye / Teeth / Mouth 不畫輪廓）；細部顏色全在頂點色。
   * 權重：每個部件以「剛性」或「沿軸線性混合」指定骨骼權重，不依賴 heat weighting（穩定、可重現）。
   * 動作：每個 action 是一個 pose 函式 fn(t)（t∈[0,1]），逐格取樣成關鍵影格；循環動作首尾相同。
     pose 以「骨骼靜止姿勢下的骨架空間軸」描述旋轉（例如 ('Y', 30) = 繞前後軸轉 30°），由 Rig 轉成 bone-local。
@@ -103,7 +104,11 @@ def keys(t, pts):
 class MeshBuilder:
     """把多個部件組進同一個 bmesh；顏色（CORNER byte color）與骨骼權重逐部件指定。"""
 
-    def __init__(self, bones):
+    def __init__(self, bones, materials=('Main',)):
+        # materials：材質名稱（依 ARCHITECTURE §9.4 命名約定，例如 ('Feather', 'Beak', 'Eye')）；
+        # use(name) 之後建立的部件都屬於該材質（glTF 中每個材質一個 primitive）。
+        self.materials = list(materials)
+        self.slot = 0
         self.bm = bmesh.new()
         self.col = self.bm.loops.layers.color.new('Color')
         self.dl = self.bm.verts.layers.deform.verify()
@@ -118,6 +123,7 @@ class MeshBuilder:
             bmesh.ops.recalc_face_normals(self.bm, faces=faces)
         for f in faces:
             f.smooth = smooth
+            f.material_index = self.slot
             c = color(f.calc_center_median(), f.normal) if callable(color) else color
             rgba = (*hex_rgb(c), 1.0) if isinstance(c, str) else (c[0], c[1], c[2], 1.0)
             for loop in f.loops:
@@ -131,6 +137,11 @@ class MeshBuilder:
                 if wt > 1e-4:
                     v[self.dl][self.bidx[b]] = wt / tot
         return faces
+
+    def use(self, material_name):
+        """切換之後部件所屬的材質（名稱必須在建構時的 materials 清單內）。"""
+        self.slot = self.materials.index(material_name)
+        return self
 
     def ellipsoid(self, center, radii, color, weights, rot=(0, 0, 0), seg=(14, 9), smooth=True):
         m = (Matrix.Translation(Vector(center) + self.offset)
@@ -198,7 +209,8 @@ class MeshBuilder:
         return self.loft([(p0, r0, r0 * squash), (p1, r1, r1 * squash)], color, weights,
                          U=U, V=V, n=n, smooth=smooth)
 
-    def to_object(self, name, arm_obj, material):
+    def to_object(self, name, arm_obj, material=None):
+        """material 省略時依 self.materials 建立（或沿用同名的）匯出材質。"""
         me = bpy.data.meshes.new(name)
         self.bm.normal_update()
         self.bm.to_mesh(me)
@@ -214,7 +226,11 @@ class MeshBuilder:
                 me.color_attributes.render_color_index = me.color_attributes.active_color_index
             except Exception:
                 pass
-        me.materials.append(material)
+        if material is not None:
+            me.materials.append(material)
+        else:
+            for mname in self.materials:
+                me.materials.append(bpy.data.materials.get(mname) or export_material(mname))
         obj.parent = arm_obj
         mod = obj.modifiers.new('Armature', 'ARMATURE')
         mod.object = arm_obj
@@ -249,9 +265,12 @@ def chain(key, pts):
 
 
 def export_material(name):
-    """匯出用材質：Principled（Base Color ← 頂點色）。three.js 端會換成 MeshToonMaterial。"""
+    """匯出用材質：Principled（Base Color ← 頂點色）。名稱依 ARCHITECTURE §9.4 命名約定
+    （Feather / Shell / Fur / Skin / Beak / Eye / Teeth / Mouth…），three.js 端 materials.fromGLTF()
+    依名稱換成 toon（Eye / Teeth / Mouth 不畫輪廓）。"""
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
+    mat.use_backface_culling = True     # 部件都是封閉網格 → glTF doubleSided=false（toon 單面＋描邊正確）
     nt = mat.node_tree
     bsdf = nt.nodes.get('Principled BSDF')
     attr = nt.nodes.new('ShaderNodeVertexColor')
@@ -429,6 +448,7 @@ OUTLINE_COLOR = '#2b2420'
 def toon_material(name='M_ToonPreview'):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
+    mat.use_backface_culling = True     # 部件都是封閉網格 → glTF doubleSided=false（toon 單面＋描邊正確）
     nt = mat.node_tree
     for n in list(nt.nodes):
         nt.nodes.remove(n)
@@ -467,6 +487,7 @@ def toon_material(name='M_ToonPreview'):
 def flat_material(name, color, emission=True, alpha=1.0):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
+    mat.use_backface_culling = True     # 部件都是封閉網格 → glTF doubleSided=false（toon 單面＋描邊正確）
     nt = mat.node_tree
     bsdf = nt.nodes.get('Principled BSDF')
     rgb = hex_rgb(color) if isinstance(color, str) else color
@@ -555,8 +576,10 @@ def setup_preview_scene(ground_color='#ead9ab', ground_z=0.0, world='#dcebf3', s
 def preview_materials(mesh_objs):
     tm = bpy.data.materials.get('M_ToonPreview') or toon_material()
     for o in mesh_objs:
+        n = max(1, len(o.data.materials))
         o.data.materials.clear()
-        o.data.materials.append(tm)
+        for _ in range(n):          # 每個材質槽都換成預覽材質（保留 face 的 material_index）
+            o.data.materials.append(tm)
 
 
 def _text(label, size, mat):

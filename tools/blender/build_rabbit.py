@@ -10,12 +10,13 @@ import math
 import os
 import sys
 
+sys.dont_write_bytecode = True   # 不在 repo 裡留下 __pycache__
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import animal_kit as K  # noqa: E402
 from animal_kit import Pose  # noqa: E402
 
-C = dict(fur='#f7f6f2', belly='#ffffff', shade='#ebe9e3', foot='#e6e4dd', pink='#f3b6c2', nose='#e8909f',
-         eye='#2f2c29', hi='#ffffff')
+C = dict(fur='#f7f6f2', belly='#f5f3ee', shade='#ebe9e3', foot='#e6e4dd', pink='#f3b6c2', nose='#e8909f',
+         eye='#2f2c29', hi='#f3efe6')
 
 BONES = [
     ('root', (0, 0, 0), (0, 0.08, 0), None, 0),
@@ -36,7 +37,7 @@ BONE_NAMES = [b[0] for b in BONES]
 
 
 def build_mesh(arm):
-    mb = K.MeshBuilder(BONE_NAMES)
+    mb = K.MeshBuilder(BONE_NAMES, ('Fur', 'Eye'))
     body_w = K.chain('y', [(-0.05, 'chest'), (0.03, 'hips')])
     mb.ellipsoid((0, 0.02, 0.112), (0.086, 0.112, 0.1),
                  lambda c, n: C['belly'] if (n.z < -0.2 and c.y < 0.02) else C['fur'], body_w, seg=(18, 12))
@@ -44,8 +45,10 @@ def build_mesh(arm):
     mb.ellipsoid((0, -0.088, 0.2), (0.068, 0.066, 0.063), C['fur'], 'head', seg=(16, 10))
     for sx in (1, -1):
         mb.ellipsoid((0.03 * sx, -0.128, 0.182), (0.03, 0.026, 0.024), C['fur'], 'head', seg=(10, 7))
+        mb.use('Eye')
         mb.ellipsoid((0.05 * sx, -0.124, 0.214), (0.0115, 0.009, 0.0125), C['eye'], 'head', seg=(8, 6))
         mb.ellipsoid((0.054 * sx, -0.131, 0.219), (0.0035, 0.003, 0.0035), C['hi'], 'head', seg=(6, 4))
+        mb.use('Fur')
     mb.ellipsoid((0, -0.152, 0.193), (0.0095, 0.007, 0.0075), C['nose'], 'head', seg=(8, 5))
     # 長耳（兩節；朝前的面＝粉色內耳）
     for s, sx in (('L', 1), ('R', -1)):
@@ -63,7 +66,7 @@ def build_mesh(arm):
         mb.ellipsoid((0.058 * sx, 0.05, 0.07), (0.04, 0.058, 0.054), C['fur'], {f'thigh.{s}': 0.8, 'hips': 0.2}, seg=(12, 8))
         mb.ellipsoid((0.057 * sx, -0.005, 0.014), (0.024, 0.058, 0.014), C['foot'], f'foot.{s}', seg=(10, 6))
     mb.ellipsoid((0, 0.132, 0.125), (0.032, 0.03, 0.032), C['belly'], 'tail', seg=(10, 7))
-    return mb.to_object('Rabbit_Mesh', arm, K.export_material('M_Rabbit'))
+    return mb.to_object('Rabbit_Mesh', arm)
 
 
 # ─────────────────────────────────────────────────────────────

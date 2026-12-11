@@ -10,6 +10,7 @@ import math
 import os
 import sys
 
+sys.dont_write_bytecode = True   # 不在 repo 裡留下 __pycache__
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import animal_kit as K  # noqa: E402
 from animal_kit import Pose  # noqa: E402
@@ -48,7 +49,7 @@ BONE_DEF = {b[0]: b for b in BONES}
 def build_mesh(arm, variant):
     c = PAL[variant]
     cannibal = variant == 'cannibal'
-    mb = K.MeshBuilder(BONE_NAMES)
+    mb = K.MeshBuilder(BONE_NAMES, ('Shell', 'Eye'))
 
     def shell_col(cc, n):
         if n.z < -0.25:
@@ -63,11 +64,13 @@ def build_mesh(arm, variant):
     # 眼柄＋眼珠
     for s, sx in (('L', 1), ('R', -1)):
         mb.cone((0.024 * sx, -0.052, 0.088), (0.03 * sx, -0.062, 0.126), 0.0055, 0.0045, c['stalk'], f'eye.{s}', n=6)
+        mb.use('Eye')       # 眼珠不畫輪廓（§9.4）
         mb.ellipsoid((0.0305 * sx, -0.063, 0.131), (0.0125, 0.0125, 0.0135), c['eye'], f'eye.{s}', seg=(10, 7))
         if not cannibal:
-            mb.ellipsoid((0.034 * sx, -0.073, 0.137), (0.0035, 0.003, 0.0035), '#ffffff', f'eye.{s}', seg=(6, 4))
+            mb.ellipsoid((0.034 * sx, -0.073, 0.137), (0.0035, 0.003, 0.0035), '#f3efe6', f'eye.{s}', seg=(6, 4))
         if cannibal:
             mb.ellipsoid((0.0305 * sx, -0.0715, 0.133), (0.004, 0.003, 0.0045), '#1b0a05', f'eye.{s}', seg=(6, 4))
+        mb.use('Shell')
     # 八腳（兩節，腳尖深色）
     for s, sx in (('L', 1), ('R', -1)):
         for i in range(4):
@@ -111,12 +114,8 @@ def build_mesh(arm, variant):
             p0 = K.Vector((x, y, 0.108))
             mb.cone(p0, p0 + K.Vector((0, 0.004, 0.022)), 0.0065, 0.0, c['spike'], 'body', n=5)
     name = 'Crab_Cannibal_Mesh' if cannibal else 'Crab_Mesh'
-    mat = bpy_mat('M_Crab_Cannibal' if cannibal else 'M_Crab')
-    return mb.to_object(name, arm, mat)
-
-
-def bpy_mat(name):
-    return K.export_material(name)
+    # 兩隻 mesh 共用同名材質 Shell / Eye（顏色在頂點色裡，three.js 端只需一份材質）
+    return mb.to_object(name, arm)
 
 
 # ─────────────────────────────────────────────────────────────
