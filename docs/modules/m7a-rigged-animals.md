@@ -269,7 +269,7 @@ python tools/blender/build_seagull.py --no-render
 - 鯊魚水紋在慢速巡邏時是同心圓（v1.1 同樣是在背鰭後方疊橢圓），衝刺時改成短命、擴散快的尾流。
 - 食人蟹欄位（`cannibal` / `variant`）、白兔 `pose` 是提議的擴充，v1.1 沒有。
 - 測試台模擬只移植了 M7a 需要的部分（沒有築巢、`fishes` 只給海鷗捕魚用）；正式邏輯屬 M9。
-- 截圖只在 headless Chromium（SwiftShader WebGL2）驗證；WebGPU 後端未截圖（`--webgpu` 走離屏），程式不依賴後端特性。
+- 文件截圖都用 headless Chromium（SwiftShader WebGL2）拍；WebGPU 後端只用 `--webgpu` 驗證過總覽與 `lineup=seagull`（無錯誤、蒙皮與輪廓正常），沒在實機 GPU 上看過。
 
 ## 契約變更請求
 
