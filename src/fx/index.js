@@ -63,6 +63,7 @@ const _v = new Vector3();
  * @param {number} [opts.laserFromHeight=1.1]    雷射起點在沙堡格頂面上方的高度（u，待 M6 沙堡模型確定）
  * @param {number} [opts.shieldHeight=0.5]       能量盾中心在格頂面上方的高度（u）
  * @param {number} [opts.shieldRadius=0.55]      能量盾半徑（u）
+ * @param {boolean} [opts.rain=true]            false = 不畫雨（整合時若改用 M2 的雨，避免畫兩次）
  * @param {Partial<{sprite:number, glow:number, ground:number, chunk:number}>} [opts.capacity]
  */
 export function createFxView(ctx, opts = {}) {
@@ -158,7 +159,7 @@ export function createFxView(ctx, opts = {}) {
     chunk: (d) => pools.chunk.spawn(t, d),
     addEmitter: (e) => { emitters.push({ ...e, endT: t + e.durationMs, dur: e.durationMs, acc: 0 }); },
   };
-  const rain = createRain(fx, world);
+  const rain = opts.rain === false ? null : createRain(fx, world);
 
   // ── 角色位置 ─────────────────────────────────────────────────────────────
   function sinkOf(gx, gy) {
@@ -387,7 +388,7 @@ export function createFxView(ctx, opts = {}) {
       syncLasers(state);
       syncShields(state);
       syncIcons(state);
-      rain.update(state, dt);
+      rain?.update(state, dt);
       for (const p of Object.values(pools)) p.flush(t);
     },
 
@@ -401,7 +402,7 @@ export function createFxView(ctx, opts = {}) {
       shieldRecs.clear();
       laserSeen = null;
       pending.length = 0;
-      rain.reset();
+      rain?.reset();
       lasers.write([]);
       shields.write([]);
       icons.write([]);

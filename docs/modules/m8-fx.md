@@ -107,6 +107,7 @@ fx.dispose();                               // 釋放 geometry / 材質 / 貼圖
 | `laserFromHeight` | 1.1 | 光柱起點在沙堡格頂面上方的高度（待 M6 雷射沙堡模型確定後調整） |
 | `shieldHeight` / `shieldRadius` | 0.5 / 0.55 | 能量盾中心高度與半徑 |
 | `random` | `Math.random` | 亂數（測試台用固定種子） |
+| `rain` | `true` | `false` = 不畫雨。M2（CCC-0324/Quantum-Beach#4）也做了雨；ARCHITECTURE 的部件表把雨分給 M8，整合時二選一，避免畫兩次 |
 | `capacity` | `{ sprite: 8192, glow: 4096, ground: 2048, chunk: 2048 }` | 各粒子池上限（ring buffer，滿了覆寫最舊的） |
 
 ### emit presets
@@ -173,7 +174,7 @@ GPU 粒子在頂點階段從 instance 資料算出位置（面向鏡頭的 billb
 ### 效能
 
 - **Draw call**：4 個粒子池 + 光柱 + 能量盾 + 圖示 = **最多 7**，與粒子數量無關；沒有特效時 mesh 隱藏 = **0**。
-  壓力測試（每幀全部 preset ×2、90 幀＋大雨，存活粒子峰值約 6,400）實測 **+7**（預算 15）。
+  自我檢查的壓力測試（每幀全部 preset ×2、90 幀＋大雨，存活粒子峰值約 6,400）實測 **+7**（預算 15）。
 - **CPU**：粒子只在產生時寫一次 28 個 float（ring buffer，只上傳變動區段）；之後的位置、旋轉、大小、顏色、
   淡出、落地全部在 GPU 以解析解計算（含線性阻力的拋物線）。
 - 透明材質都設 `forceSinglePass`（雙面透明物件不會被拆成兩個 pass）。
