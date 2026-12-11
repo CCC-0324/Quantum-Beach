@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>M6a 地面小物件測試台</title>
+<!-- importmap：版本鎖定，所有頁面必須相同（見 docs/ARCHITECTURE.md §importmap） -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+// ═══════════════════════════════════════════════════════════════════════════
+// test/small-objects.js — M6a 地面小物件測試台
+// ───────────────────────────────────────────────────────────────────────────
+// 以 v1.1 欄位組出假的遊戲狀態，並用一個迷你邏輯模擬 v1.1 的時序：
+//   投擲落地 / 落水 → 浮木 sinking → rising → floating、撞到石頭木頭 → 二次彈飛、
+//   撒網落淺海 → deployedNet、落乾淨石地 → 小水灘、收網 → 80% 漂浮肉。
+// URL 參數（除 harness 的參數外）：
+//   ?seed=7            生成種子
+//   ?freeze=0.45       把所有飛行中的物件凍結在拋物線的 t（截圖用）
+//   ?showcase=1        一次擺出全部狀態（地上網 + 拋擲中的網 + 撒在海上的網 + 飛行物）
+//   ?closeup=shell1    單一物件特寫（自動開轉盤；飛行物特寫不轉）；名稱見 CLOSEUPS
+//   ?ct=0.5            飛行物特寫（flyWood / flyPebble / netThrow）凍結的拋物線 t
+//   ?held=wood         在假玩家手邊預覽 makeHeldMesh('pebble' | 'wood')
+// ═══════════════════════════════════════════════════════════════════════════
+import { Vector3 } from 'three/webgpu';
+import { createHarness } from '../src/core/harness.js';
+import { COLS, ROWS, TERRAIN, topY } from '../src/core/units.js';
+import { createSmallObjectsView, resolveThrow, throwPoint, THROW_K } from '../src/objects/small/index.js';
+import { v1ToScreen } from '../src/objects/small/lib/coords.js';
+import { mulberry32 } from '../src/objects/small/lib/rng.js';
+
+const params = new URLSearchParams(location.search);
+
+// ── 測試地圖：10×10，後高前低（石 → 草 → 沙 → 淺海 → 深海）─────────────────
+const AREA = { gx0: 5, gy0: 4, size: 10 };
+function makeMap() {
+  const map = [];
+  for (let gy = 0; gy < ROWS; gy++) map.push(new Array(COLS).fill(TERRAIN.VOID));
+  for (let y = 0; y < AREA.size; y++) for (let x = 0; x < AREA.size; x++) {
+    const s = x + y;
+    map[AREA.gy0 + y][AREA.gx0 + x] = s <= 4 ? 3 : s <= 7 ? 2 : s <= 11 ? 1 : s <= 14 ? 0 : -1;
+  }
+  return map;
+}
+const BASE_MAP = makeMap();
+
+// ── 假狀態（欄位與 v1.1 相同）───────────────────────────────────────────────
+const state = {
+  pebbleObjects: [], woodObjects: [], floatingWoods: [], shellObjects: [], shellShards: [],
+  cottonYarnObjects: [], basketObjects: [], meatObjects: [], puddles: [],
+  groundNet: null, deployedNet: null, netThrowAnim: null, throwAnim: null, secondaryThrows: [],
+};
+
+const cfg = {
+  seed: Number(params.get('seed')) || 7,
+  pebbles: 9, woods: 3, shells: 3, shards: 2, sharpShards: 1, yarns: 5, baskets: 2,
+  meats: 2, meatsInWater: 1, puddles: 2, floatingWoods: 2,
+  groundNet: true, deployedNet: true,
+  // 投擲
+  autoThrow: false, autoNet: false, pixelOnly: false, bounceChance: 0.5,
+  freeze: params.get('freeze') !== null ? Number(params.get('freeze')) : -1,
+  // 特寫
+  closeup: params.get('closeup') || 'none',
+  held: params.get('held') || 'none',  // 手持模型預覽：none | pebble | wood
+  closeupZoom: 12,
+  closeupT: params.get('ct') !== null ? Number(params.get('ct')) : 0.5, // 飛行物特寫凍結的 t
+};
+
+// 飛行物特寫：從 (8, 8.5) 拋到 (11, 8.5)，中點正好在 world 原點；凍結在 cfg.closeupT
+const flyBorn = (now, dur) => now - Math.max(0, Math.min(1, cfg.closeupT)) * dur;
+const flyAnim = (isWood, now) => ({
+  fromGx: 8, fromGy: 8.5, toGx: 11, toGy: 8.5, tgx: 11, tgy: 8, born: flyBorn(now, isWood ? 540 : 520),
+  duration: isWood ? 540 : 520, done: false, phase: 'throwing', shade: 172,
+  ...(isWood ? { isWood: true, woodFrameIdx: 1 } : {}),
+});
+const netAnim = (now) => ({ fromGx: 8, fromGy: 8.5, toGx: 11, toGy: 8.5, tgx: 11, tgy: 8, born: flyBorn(now, 580), duration: 580, done: false });
+
+const CLOSEUPS = {
+  none: null,
+  pebble: { zoom: 34, h: 0.05, terrain: 3, obj: (o) => ({ pebbleObjects: [{ ...o, shade: 171, sRx: 4, sRy: 3, angle: 0 }] }) },
+  pebbleVeined: { zoom: 34, h: 0.05, terrain: 3, obj: (o) => ({ pebbleObjects: [{ ...o, shade: 172, sRx: 4, sRy: 3, angle: 0 }] }) },
+  wood: { zoom: 19, h: 0.06, terrain: 1, obj: (o) => ({ woodObjects: [{ ...o, frameIdx: 1 }] }) },
+  woodFloat: { zoom: 19, h: 0.02, terrain: 0, obj: (o, now) => ({ floatingWoods: [{ ...o, frameIdx: 3, phase: 'floating', born: now - 2000, floatStart: now - 800 }] }) },
+  shell0: { zoom: 40, h: 0.07, terrain: 1, obj: (o) => ({ shellObjects: [{ ...o, variant: 0 }] }) },
+  shell1: { zoom: 42, h: 0.02, terrain: 1, obj: (o) => ({ shellObjects: [{ ...o, variant: 1 }] }) },
+  shell2: { zoom: 44, h: 0.02, terrain: 1, obj: (o) => ({ shellObjects: [{ ...o, variant: 2 }] }) },
+  shard: { zoom: 46, h: 0.02, terrain: 1, obj: (o) => ({ shellShards: [{ ...o, angle: 0.6 }] }) },
+  shardSharp: { zoom: 40, h: 0.02, terrain: 1, obj: (o) => ({ shellShards: [{ ...o, angle: 0.6, isSharp: true, durability: 10 }] }) },
+  yarn: { zoom: 20, h: 0.05, terrain: 1, obj: (o) => ({ cottonYarnObjects: [{ ...o }] }) },
+  basket: { zoom: 12, h: 0.24, terrain: 1, obj: (o) => ({ basketObjects: [{ ...o }] }) },
+  meat: { zoom: 26, h: 0.07, terrain: 1, obj: (o) => ({ meatObjects: [{ ...o }] }) },
+  meatWater: { zoom: 26, h: 0.03, terrain: 0, obj: (o) => ({ meatObjects: [{ ...o, inWater: true }] }) },
+  netGround: { zoom: 14, h: 0.02, terrain: 1, obj: (o) => ({ groundNet: { ...o } }) },
+  netDeployed: { zoom: 14, h: 0.0, terrain: 0, obj: (o, now) => ({ deployedNet: { ...o, born: now } }) },
+  flyWood: { zoom: 13, fly: 'main', terrain: 1, obj: (o, now) => ({ throwAnim: flyAnim(true, now) }) },
+  flyPebble: { zoom: 26, fly: 'main', terrain: 1, obj: (o, now) => ({ throwAnim: flyAnim(false, now) }) },
+  netThrow: { zoom: 8, fly: 'net', terrain: 1, obj: (o, now) => ({ netThrowAnim: netAnim(now) }) },
+  puddle: { zoom: 18, h: 0.0, terrain: 3, obj: (o, now) => ({ puddles: [{ ...o, born: now - 5000, fadeDur: 0 }] }) },
+};
+
+let H = null;          // harness ctx
+let view = null;
+let closeupState = null;
+const closeTarget = new Vector3(0, 0, 0);
+
+const key = (gx, gy) => `${gx},${gy}`;
+const tileAt = (gx, gy) => H.world.tileAt(gx, gy);
+const isWater = (t) => t === 0 || t === -1;
+
+function cellsOf(types) {
+  const out = [];
+  for (let y = 0; y < AREA.size; y++) for (let x = 0; x < AREA.size; x++) {
+    const gx = AREA.gx0 + x, gy = AREA.gy0 + y;
+    if (types.includes(tileAt(gx, gy))) out.push({ gx, gy });
+  }
+  return out;
+}
+
+function occupiedSet() {
+  const s = new Set();
+  const add = (list) => { for (const o of list) s.add(key(o.gx, o.gy)); };
+  add(state.pebbleObjects); add(state.woodObjects); add(state.floatingWoods); add(state.shellObjects);
+  add(state.shellShards); add(state.cottonYarnObjects); add(state.basketObjects); add(state.meatObjects);
+  add(state.puddles);
+  if (state.groundNet) s.add(key(state.groundNet.gx, state.groundNet.gy));
+  if (state.deployedNet) s.add(key(state.deployedNet.gx, state.deployedNet.gy));
+  if (H) s.add(key(Math.round(H.player.gx), Math.round(H.player.gy)));
+  return s;
+}
+
+// ── 依數量與種子生成 ─────────────────────────────────────────────────────
+function regenerate() {
+  const now = H.time.nowMs;
+  const rand = mulberry32(cfg.seed * 2654435761);
+  for (const k of Object.keys(state)) state[k] = Array.isArray(state[k]) ? [] : null;
+  const used = new Set([key(Math.round(H.player.gx), Math.round(H.player.gy))]);
+  const take = (types, n, make) => {
+    const c = cellsOf(types).filter((p) => !used.has(key(p.gx, p.gy)));
+    for (let i = c.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [c[i], c[j]] = [c[j], c[i]]; }
+    const out = [];
+    for (const p of c.slice(0, n)) { used.add(key(p.gx, p.gy)); out.push(make(p)); }
+    return out;
+  };
+  const off = (ax, ay) => ({ ox: (rand() - 0.5) * 2 * ax, oy: (rand() - 0.5) * 2 * ay });
+  state.puddles = take([3], cfg.puddles, (p) => ({ ...p, born: now, fadeDur: 0 }));
+  state.pebbleObjects = take([3, 3, 2, 1], cfg.pebbles, (p) => ({ ...p, ...off(7, 4), sRx: 4, sRy: 3, angle: 0, shade: 171 + Math.floor(rand() * 5) }));
+  state.woodObjects = take([1], cfg.woods, (p) => ({ ...p, frameIdx: Math.floor(rand() * 4), ox: Math.round((rand() - 0.5) * 10), oy: Math.round((rand() - 0.5) * 6) }));
+  state.shellObjects = take([1], cfg.shells, (p) => ({ ...p, ...off(6, 3), variant: Math.floor(rand() * 3) }));
+  state.shellShards = [
+    ...take([1, 3], cfg.shards, (p) => ({ ...p, ...off(4, 2), angle: rand() * Math.PI * 2 })),
+    ...take([1, 3], cfg.sharpShards, (p) => ({ ...p, ...off(4, 2), angle: rand() * Math.PI * 2, isSharp: true, durability: 10 })),
+  ];
+  state.cottonYarnObjects = take([1, 2], cfg.yarns, (p) => ({ ...p }));
+  state.basketObjects = take([1], cfg.baskets, (p) => ({ ...p }));
+  state.meatObjects = [
+    ...take([1, 2, 3], cfg.meats, (p) => ({ ...p, ...off(5, 3) })),
+    ...take([0], cfg.meatsInWater, (p) => ({ ...p, ox: 0, oy: 0, inWater: true })),
+  ];
+  state.floatingWoods = take([0, -1], cfg.floatingWoods, (p) => ({
+    ...p, frameIdx: Math.floor(rand() * 4), born: now - 3000, phase: 'floating', riseStart: now - 2500, floatStart: now - 1800 + rand() * 1800,
+  }));
+  if (cfg.groundNet) state.groundNet = take([1], 1, (p) => ({ ...p }))[0] || null;
+  if (cfg.deployedNet) state.deployedNet = take([0], 1, (p) => ({ ...p, born: now, lastRipple: now }))[0] || null;
+}
+
+// ── 迷你邏輯：投擲 ───────────────────────────────────────────────────────
+function pickTarget(minD = 1, maxD = 4, filter = null) {
+  const px = Math.round(H.player.gx), py = Math.round(H.player.gy);
+  const c = [];
+  for (let dy = -maxD; dy <= maxD; dy++) for (let dx = -maxD; dx <= maxD; dx++) {
+    const d = Math.max(Math.abs(dx), Math.abs(dy));
+    if (d < minD || d > maxD) continue;
+    const gx = px + dx, gy = py + dy;
+    const t = tileAt(gx, gy);
+    if (t < -1) continue;
+    if (filter && !filter(t, gx, gy)) continue;
+    c.push({ gx, gy });
+  }
+  return c.length ? c[Math.floor(Math.random() * c.length)] : null;
+}
+
+function makeThrow(isWood, tgx, tgy, extra = {}) {
+  const now = H.time.nowMs;
+  const t = tileAt(tgx, tgy);
+  const sinks = isWater(t);
+  const landOx = sinks ? 0 : (Math.random() - 0.5) * 14;
+  const landOy = sinks ? 0 : (Math.random() - 0.5) * 8;
+  const pg = { gx: H.player.gx, gy: H.player.gy };
+  const sp = v1ToScreen(pg.gx, pg.gy, tileAt(Math.round(pg.gx), Math.round(pg.gy)));
+  const tp = v1ToScreen(tgx, tgy, t);
+  const a = {
+    // v1.1 欄位
+    startX: sp.x, startY: sp.y - 20, endX: tp.x + landOx, endY: tp.y - 4 + landOy,
+    tgx, tgy, landOx, landOy, born: now, duration: isWood ? 540 : 520, done: false,
+    sinksInWater: sinks, shade: isWood ? 0 : 171 + Math.floor(Math.random() * 5), phase: 'throwing',
+    ...(isWood ? { isWood: true, woodFrameIdx: Math.floor(Math.random() * 4), woodRotation: 0 } : {}),
+    ...extra,
+  };
+  // 3D 契約新增的格子欄位（M9/M11 填入；勾選「只用 v1.1 像素欄位」時省略以測試反解）
+  if (!cfg.pixelOnly) { a.fromGx = pg.gx; a.fromGy = pg.gy; }
+  return a;
+}
+
+function throwObject(isWood) {
+  if (state.throwAnim) return;
+  const tg = pickTarget(2, 4);
+  if (!tg) return;
+  state.throwAnim = makeThrow(isWood, tg.gx, tg.gy);
+}
+
+function launchSecondary(from, isWood, shade, frameIdx) {
+  const tg = (() => {
+    for (let i = 0; i < 12; i++) {
+      const gx = from.gx + Math.round((Math.random() - 0.5) * 6), gy = from.gy + Math.round((Math.random() - 0.5) * 6);
+      if ((gx !== from.gx || gy !== from.gy) && tileAt(gx, gy) >= -1) return { gx, gy };
+    }
+    return null;
+  })();
+  if (!tg) return;
+  const now = H.time.nowMs;
+  const t = tileAt(tg.gx, tg.gy);
+  const sinks = isWater(t);
+  const landOx = sinks ? 0 : (Math.random() - 0.5) * 14, landOy = sinks ? 0 : (Math.random() - 0.5) * 8;
+  const sp = v1ToScreen(from.gx, from.gy, tileAt(from.gx, from.gy));
+  const tp = v1ToScreen(tg.gx, tg.gy, t);
+  const sa = {
+    startX: sp.x, startY: sp.y - 4, endX: tp.x + landOx, endY: tp.y - 4 + landOy,
+    tgx: tg.gx, tgy: tg.gy, landOx, landOy, born: now, duration: 280 + Math.random() * 120, done: false,
+    sinksInWater: sinks, shade: shade ?? 173,
+    ...(isWood ? { isWood: true, woodFrameIdx: frameIdx ?? Math.floor(Math.random() * 4) } : {}),
+  };
+  if (!cfg.pixelOnly) { sa.fromGx = from.gx; sa.fromGy = from.gy; }
+  state.secondaryThrows.push(sa);
+}
+
+function land(a) {
+  const { tgx, tgy } = a;
+  const t = tileAt(tgx, tgy);
+  if (isWater(t)) {
+    if (a.isWood) state.floatingWoods.push({ gx: tgx, gy: tgy, frameIdx: a.woodFrameIdx ?? 0, born: H.time.nowMs, phase: 'sinking', lastRipple: 0 });
+    return;
+  }
+  // 撞到已有的石頭 / 木頭 → 依 v1.1 機率打飛
+  const hitP = state.pebbleObjects.findIndex((p) => p.gx === tgx && p.gy === tgy);
+  const hitW = state.woodObjects.findIndex((w) => w.gx === tgx && w.gy === tgy);
+  if (hitP >= 0 && Math.random() < cfg.bounceChance + 0.4) {
+    const pb = state.pebbleObjects.splice(hitP, 1)[0];
+    launchSecondary(pb, false, pb.shade);
+  }
+  if (hitW >= 0 && Math.random() < cfg.bounceChance + 0.4) {
+    const wd = state.woodObjects.splice(hitW, 1)[0];
+    launchSecondary(wd, true, 0, wd.frameIdx);
+  }
+  if (Math.random() < cfg.bounceChance * 0.3) { // 偶爾自己也彈走（例如打到椰子）
+    launchSecondary({ gx: tgx, gy: tgy }, !!a.isWood, a.shade, a.woodFrameIdx);
+    return;
+  }
+  if (a.isWood) state.woodObjects.push({ gx: tgx, gy: tgy, frameIdx: a.woodFrameIdx ?? Math.floor(Math.random() * 4), ox: a.landOx ?? 0, oy: a.landOy ?? 0 });
+  else state.pebbleObjects.push({ gx: tgx, gy: tgy, ox: a.landOx ?? 0, oy: a.landOy ?? 0, shade: a.shade, sRx: 4, sRy: 3, angle: 0 });
+}
+
+function castNet() {
+  if (state.netThrowAnim || state.deployedNet) return;
+  const tg = pickTarget(1, 3);
+  if (!tg) return;
+  const now = H.time.nowMs;
+  const sp = v1ToScreen(H.player.gx, H.player.gy, tileAt(Math.round(H.player.gx), Math.round(H.player.gy)));
+  const tp = v1ToScreen(tg.gx, tg.gy, tileAt(tg.gx, tg.gy));
+  state.netThrowAnim = {
+    startX: sp.x, startY: sp.y - 22, endX: tp.x, endY: tp.y - 2, tgx: tg.gx, tgy: tg.gy,
+    born: now, duration: 580, done: false,
+    ...(cfg.pixelOnly ? {} : { fromGx: H.player.gx, fromGy: H.player.gy }),
+  };
+}
+
+function isStoneClean(gx, gy) {
+  return tileAt(gx, gy) === 3 && !occupiedSet().has(key(gx, gy));
+}
+
+function retractNet() {
+  const dn = state.deployedNet;
+  if (!dn) return;
+  state.deployedNet = null;
+  if (Math.random() < 0.8) state.meatObjects.push({ gx: dn.gx, gy: dn.gy, ox: 0, oy: 0, inWater: true });
+}
+
+function rainPuddle() {
+  const c = cellsOf([3]).filter((p) => isStoneClean(p.gx, p.gy));
+  if (!c.length) return;
+  const p = c[Math.floor(Math.random() * c.length)];
+  state.puddles.push({ gx: p.gx, gy: p.gy, born: H.time.nowMs, fadeDur: 3000 });
+}
+
+function dropWoodInWater() {
+  const tg = pickTarget(1, 5, (t) => isWater(t));
+  if (!tg || state.throwAnim) return;
+  state.throwAnim = makeThrow(true, tg.gx, tg.gy);
+}
+
+// v1.1 updateFloatingWoods 的時序
+const FLOAT_SINK_DELAY = 500, FLOAT_RISE_DURATION = 700;
+function updateLogic(now) {
+  const frozen = cfg.freeze >= 0;
+  const holdT = (a, dur) => { a.born = now - Math.min(0.999, cfg.freeze) * dur; };
+  // 主投擲
+  const ta = state.throwAnim;
+  if (ta) {
+    if (frozen) holdT(ta, ta.duration);
+    else if (now - ta.born >= ta.duration) { state.throwAnim = null; land(ta); }
+  }
+  for (let i = state.secondaryThrows.length - 1; i >= 0; i--) {
+    const sa = state.secondaryThrows[i];
+    if (frozen) { holdT(sa, sa.duration); continue; }
+    if (now - sa.born >= sa.duration) { state.secondaryThrows.splice(i, 1); land(sa); }
+  }
+  // 撒網
+  const na = state.netThrowAnim;
+  if (na) {
+    if (frozen) holdT(na, na.duration);
+    else if (now - na.born >= na.duration) {
+      state.netThrowAnim = null;
+      const t = tileAt(na.tgx, na.tgy);
+      if (t === 0) state.deployedNet = { gx: na.tgx, gy: na.tgy, born: now, lastRipple: now };
+      else if (t === 3 && isStoneClean(na.tgx, na.tgy)) state.puddles.push({ gx: na.tgx, gy: na.tgy, born: now, fadeDur: 0 });
+    }
+  }
+  // 浮木
+  for (const fw of state.floatingWoods) {
+    if (fw.phase === 'sinking' && now - fw.born >= FLOAT_SINK_DELAY) { fw.phase = 'rising'; fw.riseStart = now; }
+    else if (fw.phase === 'rising' && now - fw.riseStart >= FLOAT_RISE_DURATION) { fw.phase = 'floating'; fw.floatStart = now; }
+  }
+  // 自動
+  if (!frozen && cfg.autoThrow && !state.throwAnim) throwObject(Math.random() < 0.45);
+  if (!frozen && cfg.autoNet && !state.netThrowAnim) {
+    if (state.deployedNet && now - state.deployedNet.born > 2500) retractNet();
+    else if (!state.deployedNet) castNet();
+  }
+}
+
+// ── 特寫 ─────────────────────────────────────────────────────────────────
+let savedTilt = null;
+function applyCloseup(name) {
+  const def = CLOSEUPS[name];
+  const map = BASE_MAP.map((r) => r.slice());
+  if (def) {
+    // 物件放在 world 原點（格子 9.5, 8.5），轉盤以原點為軸；周圍 4×4 改成需要的地形
+    for (let gy = 7; gy <= 10; gy++) for (let gx = 8; gx <= 11; gx++) map[gy][gx] = def.terrain;
+    H.world.setMap(map);
+    closeupState = (now) => def.obj({ gx: 9.5, gy: 8.5, ox: 0, oy: 0 }, now);
+    H.player.gx = 8; H.player.gy = 9;                         // 夜晚光圈仍罩住物件
+    H.marker.scale.setScalar(0.001);
+    closeTarget.set(0, topY(def.terrain) + (def.h ?? 0), 0);
+    if (def.fly) {
+      // 鏡頭對準凍結時刻的飛行物（飛行物特寫不開轉盤，物件不在原點時才不會繞圈）
+      const st = def.obj({ gx: 9.5, gy: 8.5, ox: 0, oy: 0 }, H.time.nowMs);
+      const a = def.fly === 'net' ? st.netThrowAnim : st.throwAnim;
+      const r = resolveThrow(a, H.world, def.fly === 'net' ? THROW_K.net : THROW_K.main);
+      const pt = throwPoint(r, Math.max(0, Math.min(1, cfg.closeupT)));
+      closeTarget.set(pt.x, pt.y, pt.z);
+    }
+    H.cameraRig.setFollowTarget(closeTarget);
+    cfg.closeupZoom = def.zoom;
+    H.cameraRig.targetZoom = cfg.closeupZoom;
+    if (savedTilt === null) savedTilt = H.post.params.tiltShift;
+    H.post.params.tiltShift = 0;
+    const tt = H.gui.controllersRecursive().find((c) => c.property === 'turntable');
+    if (tt && tt.getValue() !== !def.fly) tt.setValue(!def.fly);
+  } else {
+    H.world.setMap(map);
+    closeupState = null;
+    H.marker.scale.setScalar(1);
+    H.cameraRig.setFollowTarget(H.playerWorld);
+    H.cameraRig.targetZoom = 1.65;
+    if (savedTilt !== null) { H.post.params.tiltShift = savedTilt; savedTilt = null; }
+    const tt = H.gui.controllersRecursive().find((c) => c.property === 'turntable');
+    if (tt && tt.getValue()) tt.setValue(false);
+  }
+}
+
+// ── showcase：一次擺出全部（截圖用）─────────────────────────────────────
+function showcase() {
+  regenerate();
+  const now = H.time.nowMs;
+  const px = Math.round(H.player.gx), py = Math.round(H.player.gy);
+  // 石頭飛往石地、木頭飛往淺海、彈飛中的石頭、拋擲中的網（飛往淺海）
+  state.throwAnim = makeThrow(false, px - 2, py - 1);
+  state.secondaryThrows = [];
+  launchSecondary({ gx: px - 3, gy: py + 1 }, true, 0, 2);
+  state.secondaryThrows[0].tgx = px - 1; state.secondaryThrows[0].tgy = py + 3;
+  const tp = { gx: px + 2, gy: py + 1 };
+  state.netThrowAnim = {
+    tgx: tp.gx, tgy: tp.gy, born: now, duration: 580, done: false, fromGx: H.player.gx, fromGy: H.player.gy,
+  };
+}
+
+// ── 手持模型（makeHeldMesh）預覽：掛在假玩家右手高度，以握點為軸擺動 ──────────
+let heldObj = null;
+const heldPos = new Vector3();
+function setHeld(kind) {
+  if (heldObj) { heldObj.userData.dispose(); heldObj = null; }
+  if (kind === 'none') return;
+  heldObj = view.makeHeldMesh(kind, kind === 'pebble' ? { shade: 172 } : { frameIdx: 1 });
+  H.scene.add(heldObj);
+}
+function updateHeld(nowMs) {
+  if (!heldObj) return;
+  heldPos.copy(H.playerWorld);
+  heldObj.position.set(heldPos.x + 0.3, heldPos.y + 0.85, heldPos.z + 0.3);
+  heldObj.rotation.set(0, 0, Math.sin(nowMs * 0.003) * 0.6);   // 揮動：繞握點
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+await createHarness({
+  title: 'M6a 地面小物件',
+  map: BASE_MAP,
+  zoom: Number(params.get('zoom')) || 1.65,
+  player: { gx: 9, gy: 8 },
+  async setup(ctx) {
+    H = ctx;
+    view = createSmallObjectsView(ctx);
+    ctx.addView(view, () => {
+      if (closeupState) return closeupState(ctx.time.nowMs);
+      return state;
+    }, 'M6a SmallObjects');
+    window.__m6a = { ctx, view, state, cfg, regenerate, throwObject, castNet, retractNet, applyCloseup, showcase };
+    if (params.get('showcase') === '1') showcase(); else regenerate();
+    if (cfg.closeup !== 'none') applyCloseup(cfg.closeup);
+    if (cfg.held !== 'none') setHeld(cfg.held);
+  },
+  update(dtMs, nowMs) {
+    if (!closeupState) updateLogic(nowMs);
+    updateHeld(nowMs);
+  },
+  gui(f, ctx) {
+    const gen = f.addFolder('生成數量與種子');
+    gen.add(cfg, 'seed', 1, 999, 1).name('種子').onFinishChange(regenerate);
+    const n = (k, max, label) => gen.add(cfg, k, 0, max, 1).name(label).onFinishChange(regenerate);
+    n('pebbles', 20, '鵝卵石'); n('woods', 8, '漂流木'); n('floatingWoods', 6, '浮木');
+    n('shells', 8, '貝殼'); n('shards', 6, '碎片刀'); n('sharpShards', 4, '磨利碎片刀');
+    n('yarns', 14, '椰子纖維'); n('baskets', 5, '籃子'); n('meats', 6, '肉（地面）');
+    n('meatsInWater', 4, '肉（漂浮）'); n('puddles', 8, '小水灘');
+    gen.add({ go: regenerate }, 'go').name('↻ 重新生成');
+
+    const water = f.addFolder('水面測試（浮木 / 漁網 / 水灘）');
+    water.add(cfg, 'groundNet').name('地上漁網').onChange(regenerate);
+    water.add(cfg, 'deployedNet').name('撒在淺海的漁網').onChange(regenerate);
+    water.add({ go: castNet }, 'go').name('🕸 撒網（拋擲）');
+    water.add({ go: retractNet }, 'go').name('收網（80% 撈到肉）');
+    water.add(cfg, 'autoNet').name('自動撒網 / 收網');
+    water.add({ go: dropWoodInWater }, 'go').name('🪵 木頭丟進水裡（浮木全流程）');
+    water.add({ go: rainPuddle }, 'go').name('💧 下雨水灘（3 秒淡入）');
+
+    const thr = f.addFolder('投擲測試');
+    thr.add({ go: () => throwObject(false) }, 'go').name('🪨 丟石頭');
+    thr.add({ go: () => throwObject(true) }, 'go').name('🪵 丟木頭');
+    thr.add(cfg, 'autoThrow').name('連續投擲');
+    thr.add(cfg, 'bounceChance', 0, 1, 0.05).name('彈飛機率');
+    thr.add(cfg, 'pixelOnly').name('只用 v1.1 像素欄位（反解）');
+    thr.add(cfg, 'freeze', -1, 1, 0.01).name('凍結飛行於 t（-1 關）');
+    thr.add({ go: showcase }, 'go').name('★ 一次擺出全部');
+
+    const cu = f.addFolder('特寫（轉盤）');
+    cu.add(cfg, 'closeup', Object.keys(CLOSEUPS)).name('物件').onChange(applyCloseup);
+    cu.add(cfg, 'closeupZoom', 3, 60, 0.5).name('特寫縮放').listen().onChange((z) => { if (closeupState) ctx.cameraRig.targetZoom = z; });
+    cu.add(cfg, 'closeupT', 0, 1, 0.01).name('飛行物凍結 t').onChange(() => { if (CLOSEUPS[cfg.closeup]?.fly) applyCloseup(cfg.closeup); });
+
+    const hf = f.addFolder('手持模型（makeHeldMesh）');
+    hf.add(cfg, 'held', ['none', 'pebble', 'wood']).name('掛在假玩家手上').onChange(setHeld);
+    const info = f.addFolder('統計');
+    const stats = { text: '' };
+    info.add(stats, 'text').name('instances').listen().disable();
+    setInterval(() => {
+      const st = view.stats;
+      stats.text = Object.entries(st).filter(([, v]) => v).map(([k, v]) => `${k.replace('m6a_', '')}:${v}`).join(' ');
+    }, 500);
+  },
+});
+</script>
+</body>
+</html>
